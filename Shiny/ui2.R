@@ -962,7 +962,7 @@ ui <- fillPage(
                                     selectInput("v_range", "Time Range",
                                                 choices = c("6m" = 6, "1y" = 12, "2y" = 24,
                                                             "5y" = 60, "Max" = 0),
-                                                selected = 24),
+                                                selected = 12),
                                     # a level means nothing without its own history to
                                     # rank it against; this is that history
                                     selectInput("v_lookback", "Rank / z-score lookback",
@@ -1004,8 +1004,9 @@ ui <- fillPage(
                                                                    height = "520px"))
                                         ),
                                         br(),
+                                        plotlyOutput("vix_plot_term",   height = "520px"),
                                         plotlyOutput("vix_plot_xasset", height = "640px"),
-                                        plotlyOutput("vix_plot_ratios", height = "520px"),
+                                        plotlyOutput("vix_plot_ratios", height = "640px"),
                                         plotlyOutput("vix_plot_cross",  height = "640px"),
                                         plotlyOutput("vix_plot_corr",   height = "460px"),
                                         plotlyOutput("vix_plot_fixed",  height = "520px"),
@@ -1797,7 +1798,11 @@ server <- function(input, output, session) {
                   "Rogers-Satchell" = "#e87ba4",
                   "Yang-Zhang"      = "#008300")
 
-        long <- est %>% left_join(iv, by = "tradeDate") %>% t_win %>%
+        # full_join, not left_join: the OHLC comes from the settled dailies and
+        # has no provisional delayed row, so a left join onto its dates cut the
+        # IV line off a session early too. The estimators simply end a day
+        # before IV; there is no intraday open/high/low to extend them with.
+        long <- est %>% full_join(iv, by = "tradeDate") %>% arrange(tradeDate) %>% t_win %>%
             pivot_longer(-tradeDate, names_to = "series", values_to = "vol") %>%
             mutate(series = factor(series, levels = names(cols)))
 
@@ -2059,76 +2064,58 @@ server <- function(input, output, session) {
     })
     
     output$ticker_plot_5 <- renderPlotly({
+        # One panel per ratio: the ratio itself with its ROLLING 252d 25/50/75% quantiles
+        # drawn on it (2026-11-09; this used to be the raw ratio over a separate percentile
+        # panel). Ranks and quantiles are computed on the full history BEFORE t_win, so a
+        # short display window still shows 252d statistics. The header prints the current
+        # reading and its percentile; hovering the ratio shows ratio and percentile.
+        rq <- function(x, p) data.table::frollapply(roll_safe(x), 252,
+                                                    function(v) quantile(v, p, na.rm = TRUE, names = FALSE))
         df <- ticker_df() %>%
             mutate(
-                iv_hv_ratio = (exErnIv30d / clsHvXern20d) %>% log,
-                iv_hv_ratio_pct = runPercentRank(roll_safe(iv_hv_ratio), 252) * 100,
-                volOfIvol_w = ew_sd_roll(c(NA, diff(log(exErnIv30d))) %>% replace_na(0), 20) *100,
+                iv_hv_ratio = exErnIv30d / clsHvXern20d,
+                iv_hv_ratio = ifelse(is.finite(iv_hv_ratio) & iv_hv_ratio > 0, iv_hv_ratio, NA),
+                iv_hv_ratio_pct = runPercentRank(roll_safe(log(iv_hv_ratio)), 252) * 100,
+                volOfIvol_w = ew_sd_roll(c(NA, diff(log(exErnIv30d))) %>% replace_na(0), 20) * 100,
                 IVVVOL_ratio = exErnIv30d / volOfIvol_w,
-                IVVVOL_ratio_pct = runPercentRank(roll_safe(IVVVOL_ratio), 252)
+                IVVVOL_ratio = ifelse(is.finite(IVVVOL_ratio), IVVVOL_ratio, NA),
+                IVVVOL_ratio_pct = runPercentRank(roll_safe(IVVVOL_ratio), 252) * 100
+            )
+        df <- df %>% mutate(
+                ivrv_q25 = rq(iv_hv_ratio, .25), ivrv_q50 = rq(iv_hv_ratio, .50), ivrv_q75 = rq(iv_hv_ratio, .75),
+                vv_q25 = rq(IVVVOL_ratio, .25), vv_q50 = rq(IVVVOL_ratio, .50), vv_q75 = rq(IVVVOL_ratio, .75)
+            ) %>% t_win   # 252d ranks/quantiles computed on the full history first
 
-            ) %>% t_win   # 252d ranks computed on the full history first
+        ratio_panel <- function(d, ycol, pcol, qpre, lab, col, fmt) {
+            y <- d[[ycol]]; pc <- d[[pcol]]
+            ok <- which(is.finite(y) & is.finite(pc))
+            head <- if (length(ok)) {
+                i <- max(ok)
+                sprintf(paste0("<b>%s</b> now ", fmt, "  ·  <b>%.0fth pct</b> (252d)"), lab, y[i], pc[i])
+            } else paste0("<b>", lab, "</b>: no data")
+            plot_ly(d, x = ~tradeDate) %>%
+                add_lines(y = d[[paste0(qpre, "_q75")]], name = "75%", hoverinfo = "skip",
+                          line = list(color = "grey55", dash = "dot", width = 1)) %>%
+                add_lines(y = d[[paste0(qpre, "_q50")]], name = "median", hoverinfo = "skip",
+                          line = list(color = "grey35", dash = "dash", width = 1.2)) %>%
+                add_lines(y = d[[paste0(qpre, "_q25")]], name = "25%", hoverinfo = "skip",
+                          line = list(color = "grey55", dash = "dot", width = 1)) %>%
+                add_lines(y = y, name = lab, line = list(color = col, width = 2),
+                          customdata = pc,
+                          hovertemplate = paste0("%{x|%Y-%m-%d}<br>", lab, " %{y:",
+                                                 sub("^%", "", fmt), "}<br>pct %{customdata:.0f}<extra></extra>")) %>%
+                layout(xaxis = list(title = ""), yaxis = list(title = lab),
+                       annotations = list(list(text = head, x = 0.5, y = 1.0, xref = "paper", yref = "paper",
+                                               xanchor = "center", yanchor = "bottom", showarrow = FALSE,
+                                               font = list(size = 15))))
+        }
 
-        #### IV / IVVOL ratio
-        p1_1 <- plot_ly(df ,
-                        x = ~tradeDate) %>%
-            add_lines(y = ~IVVVOL_ratio, name = "IV/VVOL ratio", line = list(color = "cyan3")) %>%
-            layout(
-                xaxis = list(title = ""), yaxis = list(title = "IV/VVOL ratio"),font = list(size = 16)
-            )
-        p1_2 <- plot_ly(df ,
-                        x = ~tradeDate) %>%
-            add_lines(y = ~IVVVOL_ratio_pct, name = "IV/VVOL ratio pct", line = list(color = "cyan3")) %>%
-            layout(
-                xaxis = list(title = ""), yaxis = list(title = "IV/VVOL ratio pct"),font = list(size = 16)
-            )
-        p1 <- subplot(
-            p1_1, p1_2,
-            nrows = 2,
-            shareX = TRUE,
-            titleX = TRUE,
-            titleY = TRUE,
-            margin = 0.06   
-        ) %>% layout(
-            font = list(size = 16),showlegend = FALSE
-        )
-        
-        ### IV / RV ratio
-        p2_1 <- plot_ly(df ,
-                        x = ~tradeDate) %>%
-            add_lines(y = ~iv_hv_ratio, name = "IV/RV ratio", line = list(color = "blue")) %>%
-            layout(
-                xaxis = list(title = ""), yaxis = list(title = "IV/RV ratio"),font = list(size = 16)
-            )
-        p2_2 <- plot_ly(df ,
-                        x = ~tradeDate) %>%
-            add_lines(y = ~iv_hv_ratio_pct, name = "IV/RV ratio pct", line = list(color = "cyan3")) %>%
-            layout(
-                xaxis = list(title = ""), yaxis = list(title = "IV/RV ratio pct"),font = list(size = 16)
-            )
-        p2 <- subplot(
-            p2_1, p2_2,
-            nrows = 2,
-            shareX = TRUE,
-            titleX = TRUE,
-            titleY = TRUE,
-            margin = 0.06   
-        ) %>% layout(
-            font = list(size = 16),showlegend = FALSE
-        )
+        p1 <- ratio_panel(df, "IVVVOL_ratio", "IVVVOL_ratio_pct", "vv", "IV/VVOL", "cyan3", "%.1f")
+        p2 <- ratio_panel(df, "iv_hv_ratio", "iv_hv_ratio_pct", "ivrv", "IV/RV", "blue", "%.2f")
 
-        p <- subplot(
-            p1, p2,
-            titleX = TRUE,
-            titleY = TRUE,
-            margin = 0.06   
-        ) %>% layout(
-            font = list(size = 16), showlegend = FALSE,
-            title = plot_title("IV/VVOL and IV/RV ratios, with 252d percentiles")
-        )
-        
-        p
-        
+        subplot(p1, p2, titleX = TRUE, titleY = TRUE, margin = 0.06) %>%
+            layout(font = list(size = 16), showlegend = FALSE, margin = list(t = 90),
+                   title = plot_title("IV/VVOL and IV/RV ratios, with rolling 252d 25/50/75% quantiles"))
     })
     
     output$ticker_plot_6 <- renderPlotly({
@@ -2991,6 +2978,32 @@ server <- function(input, output, session) {
             config(responsive = TRUE, displaylogo = FALSE)
     })
 
+    # --- the VIX term structure through time: VIX1D ... VIX1Y on one date axis.
+    # The curve plot above is one day; this is how the tenors moved against each
+    # other to get there (inversions show as the short end crossing above).
+    # Sequential blues, short tenor = dark, so the order reads without a legend.
+    TERM_COL <- setNames(c("#08306b", "#2171b5", "#D55E00", "#6baed6", "#9ecae1", "#bdbdbd"),
+                         VIX_TERM)
+    output$vix_plot_term <- renderPlotly({
+        d <- vix_win()
+        ks <- intersect(VIX_TERM, names(d))
+        validate(need(length(ks) > 1, "VIX term indices not in the cache"))
+        last <- vix_d() %>% dplyr::slice_tail(n = 1)
+        p <- plot_ly()
+        for (k in ks) {
+            v <- last[[k]]
+            p <- p %>% add_lines(x = d$date, y = d[[k]], connectgaps = FALSE,
+                                 name = sprintf("%s  %s", k, if (is.finite(v)) sprintf("%.1f", v) else "-"),
+                                 line = list(color = TERM_COL[[k]], width = if (k == "VIX") 1.8 else 1.2),
+                                 hovertemplate = paste0("%{y:.2f}<extra>", k, "</extra>"))
+        }
+        p %>% layout(xaxis = vix_datex(), yaxis = vix_axis(TRUE), margin = VIX_MARGIN,
+                     hovermode = "x unified", font = list(size = 13),
+                     legend = list(orientation = "h", x = 0, xanchor = "left", y = -0.08),
+                     title = plot_title("VIX term structure through time: VIX1D, VIX9D, VIX, VIX3M, VIX6M, VIX1Y")) %>%
+            config(responsive = TRUE, displaylogo = FALSE)
+    })
+
     # --- cross-asset implied vol: is this an equity event, or everyone's?
     #
     # Two panes on one date axis. Levels on top, because "OVX at 56 while VIX
@@ -3035,10 +3048,22 @@ server <- function(input, output, session) {
                       line = list(color = "#b3b3b3", width = 0.8, dash = "dot")) %>%
             add_lines(x = d$date, y = rep(95, nrow(d)), showlegend = FALSE, hoverinfo = "skip",
                       line = list(color = "#b3b3b3", width = 0.8, dash = "dot"))
+        # today's percentile of every element as a header strip, each in its
+        # own line colour, so the reading is there without hovering
+        hdr <- paste(purrr::map_chr(xa$key, function(k) {
+            p <- last[[paste0(k, "_pct")]]
+            sprintf("<span style='color:%s'><b>%s</b> %sth pct</span>", XASSET_COL[[k]], k,
+                    if (is.finite(p)) sprintf("%.0f", p) else "-")
+        }), collapse = "   ·   ")
         subplot(top %>% layout(yaxis = vix_axis(TRUE)),
                 bot %>% layout(yaxis = list(title = "pctile", range = c(0, 100))),
                 nrows = 2, shareX = TRUE, titleY = TRUE, heights = c(0.55, 0.45)) %>%
-            layout(xaxis = vix_datex(), margin = VIX_MARGIN,
+            # extra top room for the header strip; l/r stay pinned to VIX_MARGIN
+            layout(xaxis = vix_datex(), margin = modifyList(VIX_MARGIN, list(t = 92)),
+                   annotations = list(list(text = paste0(hdr, "  (", vix_lb(), "d)"),
+                                           x = 0, y = 1.0, xref = "paper", yref = "paper",
+                                           xanchor = "left", yanchor = "bottom",
+                                           showarrow = FALSE, font = list(size = 13))),
                    hovermode = "x unified", font = list(size = 13),
                    legend = list(orientation = "h", x = 0, xanchor = "left", y = -0.08),
                    title = plot_title(paste0("Cross-asset implied vol: level (top), ",
@@ -3046,37 +3071,55 @@ server <- function(input, output, session) {
             config(responsive = TRUE, displaylogo = FALSE)
     })
 
-    # --- every ratio as a percentile of its own history, one panel per kind
+    # --- vol of vol: VIX, VVIX and VIX/VVIX as raw values, each against its
+    # own rolling 25/50/75% quantiles over the rank lookback, with today's value
+    # and percentile in the panel header. (The cross-product pane was dropped;
+    # the implied-vs-realised plot below covers those ratios.) Quantiles are
+    # computed on history before the window cut, so the lines start filled.
     RATIO_COL <- c("#0072B2", "#D55E00", "#009E73")
     output$vix_plot_ratios <- renderPlotly({
-        d <- vix_win()
-        shown <- VIX_RATIOS %>% dplyr::filter(plot)
-        grps <- unique(shown$group)
-        panes <- lapply(grps, function(g) {
-            ks <- shown %>% dplyr::filter(group == g)
-            p <- plot_ly()
-            for (i in seq_len(nrow(ks))) {
-                y <- d[[paste0(ks$key[i], "_pct")]]
-                if (all(!is.finite(y))) next
-                # the same three validated colour-blind-safe hues in every
-                # pane, by position, instead of plotly's default red/green cycle
-                p <- p %>% add_lines(x = d$date, y = y, name = ks$label[i],
-                                     legendgroup = g,
-                                     line = list(width = 1.3,
-                                                 color = RATIO_COL[(i - 1) %% 3 + 1]),
-                                     hovertemplate = "%{y:.0f}<extra>%{fullData.name}</extra>")
-            }
-            p %>% add_lines(x = d$date, y = rep(5, nrow(d)), showlegend = FALSE,
-                            line = list(color = "#b3b3b3", width = 0.8, dash = "dot")) %>%
-                add_lines(x = d$date, y = rep(95, nrow(d)), showlegend = FALSE,
-                          line = list(color = "#b3b3b3", width = 0.8, dash = "dot")) %>%
-                layout(yaxis = list(title = VIX_PANE[[g]], range = c(0, 100)))
+        lb <- vix_lb()
+        ks <- VIX_RATIOS %>% dplyr::filter(group == "vol of vol", key %in% names(vix_d()))
+        validate(need(nrow(ks) > 0, "vol-of-vol series not in the cache"))
+        full <- vix_d() %>% dplyr::filter(date >= vix_start() - ceiling(lb * 1.6) - 10)
+        keep <- full$date >= vix_start()
+        rq <- function(x, p) data.table::frollapply(x, lb, function(v)
+            if (sum(is.finite(v)) < lb / 2) NA_real_
+            else quantile(v, p, na.rm = TRUE, names = FALSE))
+        last <- vix_d() %>% dplyr::slice_tail(n = 1)
+        panes <- lapply(seq_len(nrow(ks)), function(i) {
+            k <- ks$key[i]; lab <- sub("\\s*\\(level\\)", "", ks$label[i])
+            x <- full[[k]]; x[!is.finite(x)] <- NA
+            fmt <- if (stats::median(x, na.rm = TRUE) < 2) "%.3f" else "%.1f"
+            yf  <- if (fmt == "%.3f") ".3f" else ".1f"
+            dt <- full$date[keep]
+            q  <- lapply(c(.25, .50, .75), function(p) rq(x, p)[keep])
+            y  <- x[keep]; pc <- full[[paste0(k, "_pct")]][keep]
+            v  <- last[[k]]; pv <- last[[paste0(k, "_pct")]]
+            hdr <- sprintf(paste0("<b>%s</b> now ", fmt, "  ·  <b>%sth pct</b> (%dd)"),
+                           lab, v, if (is.finite(pv)) sprintf("%.0f", pv) else "-", lb)
+            col <- RATIO_COL[(i - 1) %% 3 + 1]
+            plot_ly() %>%
+                add_lines(x = dt, y = q[[3]], name = "75%", showlegend = FALSE, hoverinfo = "skip",
+                          line = list(color = "#9a9a9a", width = 0.9, dash = "dot")) %>%
+                add_lines(x = dt, y = q[[2]], name = "median", showlegend = FALSE, hoverinfo = "skip",
+                          line = list(color = "#7a7a7a", width = 1, dash = "dash")) %>%
+                add_lines(x = dt, y = q[[1]], name = "25%", showlegend = FALSE, hoverinfo = "skip",
+                          line = list(color = "#9a9a9a", width = 0.9, dash = "dot")) %>%
+                add_lines(x = dt, y = y, customdata = pc, name = lab, showlegend = FALSE,
+                          line = list(color = col, width = 1.4),
+                          hovertemplate = paste0("%{y:", yf, "} · pct %{customdata:.0f}<extra>",
+                                                 lab, "</extra>")) %>%
+                layout(yaxis = list(title = lab),
+                       annotations = list(list(text = hdr, x = 0.01, y = 1.0, xref = "paper",
+                                               yref = "paper", xanchor = "left", yanchor = "bottom",
+                                               showarrow = FALSE, font = list(size = 13))))
         })
-        subplot(panes, nrows = length(panes), shareX = TRUE, titleY = TRUE) %>%
+        subplot(panes, nrows = length(panes), shareX = TRUE, titleY = TRUE, margin = 0.04) %>%
             layout(xaxis = vix_datex(), margin = VIX_MARGIN,
                    hovermode = "x unified", font = list(size = 13),
-                   title = plot_title(paste0("Ratios as percentiles of their own ",
-                                             vix_lb(), "-day history (dotted = 5 / 95)"))) %>%
+                   title = plot_title(paste0("Vol of vol, with rolling ", lb,
+                                             "-day 25 / 50 / 75% quantiles"))) %>%
             config(responsive = TRUE, displaylogo = FALSE)
     })
 
