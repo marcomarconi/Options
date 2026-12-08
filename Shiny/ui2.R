@@ -141,7 +141,11 @@ cols_to_extract <- c('ticker', 'tradeDate', 'pxAtmIv', 'hiStrikeM1', 'hiStrikeM2
                      # far less noisy than close-to-close (vrp_etf_v2 rv5_family.py:
                      # week-to-week persistence 0.65 vs 0.43), and the family the
                      # RV-surprise result was measured on
-                     "orHvXern5d"
+                     "orHvXern5d",
+                     # Earnings-INCLUSIVE ATM IV, for the straddle term structure
+                     # in the VRP section: that is what a straddle actually costs,
+                     # and its payoff carries any print inside the window.
+                     "iv10d", "iv30d", "iv60d", "iv90d", "iv6m", "iv1yr"
 )
 
 # columns in cols_to_extract that must not be coerced to numeric on load
@@ -854,7 +858,6 @@ ui <- fillPage(
                                        textInput("t_ticker", "Ticker", value = "SPY"),
                                        textInput("t_dte", "DTE", value = "25"),
                                        selectInput("t_vol_window", "Volatility Window", choices = c("30d", "60d", "90d", "6m", "1yr")),
-                                       selectInput("t_profit", "Profit", choices = c("Percentage", "Dollars")),
                                        # Display window for the time-series plots. Rolling stats are
                                        # always computed on the full history; this only trims what is
                                        # drawn (and the lookback of the cones / percentile ribbons).
@@ -883,7 +886,6 @@ ui <- fillPage(
                                            plotlyOutput("ticker_plot_4"),
                                            plotlyOutput("ticker_plot_5"),
                                            plotlyOutput("ticker_plot_6"),
-                                           plotlyOutput("ticker_plot_7"),
                                            plotlyOutput("ticker_plot_surface", height = "460px"),
                                            plotlyOutput("ticker_plot_skew", height = "560px"),
                                            plotlyOutput("ticker_plot_vert", height = "560px")
@@ -1090,7 +1092,9 @@ server <- function(input, output, session) {
         # IV line drops to the axis, and log(0/x) poisons the VRP panels, so
         # treat a zero IV as the missing value it actually is.
         df <- df %>% mutate(across(c(exErnIv10d:exErnIv1yr, starts_with("exErnDlt"),
-                                     starts_with("clsHvXern")), ~ na_if(.x, 0)))
+                                     starts_with("clsHvXern"),
+                                     any_of(c("iv10d", "iv30d", "iv60d", "iv90d", "iv6m", "iv1yr"))),
+                                   ~ na_if(.x, 0)))
         # pxAtmIv is the unadjusted price: a 2-for-1 reads as a -69% day.
         # pxAdj is back-adjusted for returns; plots of the price keep pxAtmIv.
         df$pxAdj <- split_adjust(df$tradeDate, na_if(df$pxAtmIv, 0), t_ticker_deb())
@@ -2226,20 +2230,29 @@ server <- function(input, output, session) {
 
     output$ticker_plot_3 <- renderPlotly({
         # The cone is a distribution, not a time series: at a 3m Time Range it
-        # would be drawing min/max off ~63 observations. Pin it to 2y and
+        # would be drawing min/max off ~63 observations. Pin it to 1y and
         # ignore the selector, and say so in the title.
-        cone_years <- 2
+        cone_years <- 1
         df <- ticker_df() %>%
             dplyr::filter(tradeDate >= ticker_end() - cone_years * 365.25)
 
 
 
+        # 5-95% rather than min-max (2026-12-08): on a 1y window each extreme
+        # is one day of one episode, and the band jumps when it rolls out
         stats <- list(
-            min = ~min(.x, na.rm = TRUE),
-            max   = ~max(.x, na.rm = TRUE),
+            q05 = ~quantile(.x, 0.05, na.rm = TRUE),
+            q95 = ~quantile(.x, 0.95, na.rm = TRUE),
             q25  = ~quantile(.x, 0.25, na.rm = TRUE),
             q75  = ~quantile(.x, 0.75, na.rm = TRUE),
-            current = ~last(.x)
+            # last FINITE value within the last 5 rows, not last(): the
+            # delayed snapshot appended as the newest row can carry 0 (-> NA)
+            # for every exErnIv tenor (DBA 2026-12-08: all six 0, iv30d
+            # filled), which blanked the whole IV line. Capped at 5 rows so a
+            # tenor ORATS leaves empty for weeks (DBA 1yr: 0 on 92% of days)
+            # shows a gap, not a stale value posing as current.
+            current = ~{ v <- tail(.x, 5); v <- v[is.finite(v)]
+                         if (length(v)) v[length(v)] else NA_real_ }
         )
         
         IV_expiries <- c("10d","30d","60d","90d","6m","1y")
@@ -2249,7 +2262,7 @@ server <- function(input, output, session) {
         }, .id = "stat") %>% t %>% as.data.frame() 
         colnames(cone_df_IV) <- cone_df_IV[1,]; cone_df_IV <- cone_df_IV[-1,]
         cone_df_IV$horizon <-  factor(IV_expiries, levels = IV_expiries)
-        cone_df_IV <- cone_df_IV %>% mutate(across(min:current, ~as.numeric(.x)))
+        cone_df_IV <- cone_df_IV %>% mutate(across(q05:current, ~as.numeric(.x)))
         
         RV_expiries <- c("10d","20d", "60d","90d","120d","252d")
         cone_df_RV <- map_dfr(stats, function(f) {
@@ -2258,17 +2271,17 @@ server <- function(input, output, session) {
         }, .id = "stat") %>% t %>% as.data.frame()
         colnames(cone_df_RV) <- cone_df_RV[1,]; cone_df_RV <- cone_df_RV[-1,];
         cone_df_RV$horizon <-  factor(RV_expiries, levels = RV_expiries)
-        cone_df_RV <- cone_df_RV %>% mutate(across(min:current, ~as.numeric(.x)))
+        cone_df_RV <- cone_df_RV %>% mutate(across(q05:current, ~as.numeric(.x)))
         
         cone_df_IV$RV <- cone_df_RV$current
         cone_df_RV$IV <- cone_df_IV$current
         
         p1 <- plot_ly(cone_df_IV, x = ~horizon) %>%
-            add_ribbons(ymin = ~min, ymax = ~max,
-                        name = "Min–Max",
+            add_ribbons(ymin = ~q05, ymax = ~q95,
+                        name = "5–95%",
                         line = list(width = 0),
                         fillcolor = "rgba(0,0,255,0.2)",
-                        visible=FALSE
+                        visible = TRUE
             ) %>%
             add_ribbons(ymin = ~q25, ymax = ~q75,
                         name = "IQR (25–75%)",
@@ -2295,11 +2308,11 @@ server <- function(input, output, session) {
         
         
         p2 <- plot_ly(cone_df_RV, x = ~horizon) %>%
-            add_ribbons(ymin = ~min, ymax = ~max,
-                        name = "Min–Max",
+            add_ribbons(ymin = ~q05, ymax = ~q95,
+                        name = "5–95%",
                         line = list(width = 0),
                         fillcolor = "rgba(255,0,0,0.2)",
-                        visible=FALSE) %>%
+                        visible = TRUE) %>%
             add_ribbons(ymin = ~q25, ymax = ~q75,
                         name = "IQR (25–75%)",
                         line = list(width = 0),
@@ -2333,15 +2346,17 @@ server <- function(input, output, session) {
                     yanchor = "top",
                     pad = list(l = 0, r = 0, t = 0, b = 0),  # <-- remove whitespace padding
                     buttons = list(
+                        # one entry per subplot trace (2 panels x 4): a shorter
+                        # list cycles and hid the wrong lines
                         list(
-                            label = "Hide Min–Max",
+                            label = "Hide 5–95%",
                             method = "restyle",
-                            args = list("visible", list(FALSE, TRUE, TRUE))
+                            args = list("visible", list(FALSE, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, TRUE))
                         ),
                         list(
                             label = "Show All",
                             method = "restyle",
-                            args = list("visible", list(TRUE, TRUE, TRUE))
+                            args = list("visible", list(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE))
                         )
                     )
                 )
@@ -2354,20 +2369,21 @@ server <- function(input, output, session) {
             margin = 0.06   
         ) %>% layout(
             font = list(size = 16), showlegend = FALSE,
-            title = plot_title("Volatility cone - fixed 2y lookback, ignores Time Range")
+            title = plot_title("Volatility cone - fixed 1y lookback, ignores Time Range")
         )
         p
         
     })
     
     output$ticker_plot_4 <- renderPlotly({
-        t_vol_window <- as.character(input$t_vol_window)
         # Each IV tenor against the ORATS ex-earnings HV nearest its horizon.
         # The horizons do not match exactly: IV tenors are calendar days, HV
         # windows trading days, and ORATS has no 42d or 63d HV - so 10d IV
         # (~7 sessions) meets a 10-session RV, and 60d IV (~42 sessions) is
         # lagged 60 rows against a 60-session RV. 30d, 6m and 1y line up.
         # A zero HV is ORATS's missing value, not zero vol.
+        # (2026-12-08: the level time series on the left was dropped; the
+        # term structure moved left and the straddle version took the right.)
         hv <- function(x) na_if(x, 0)
         df <- ticker_df() %>%
             mutate(
@@ -2386,52 +2402,87 @@ server <- function(input, output, session) {
                 NOW_60 = log(exErnIv60d / hv(clsHvXern60d)),
                 NOW_90 = log(exErnIv90d / hv(clsHvXern60d)),
                 NOW_120 = log(exErnIv6m / hv(clsHvXern120d)),
-                NOW_252 = log(exErnIv1yr / hv(clsHvXern252d))) %>%
-            mutate(across(c(starts_with("VRP_"), starts_with("NOW_")),
-                          ~ if_else(is.finite(.x), .x, NA_real_)))
+                NOW_252 = log(exErnIv1yr / hv(clsHvXern252d)))
+
+        # The same horizons as a TRADE: an ATM straddle bought at the tenor's
+        # IV and held to the horizon. Its payoff is |S_T - S_0|, the TERMINAL
+        # move, where the left panel scores the PATH vol - a delta-hedged
+        # straddle earns the left panel, an unhedged one this. Plotted as the
+        # SHORT seller's return on premium, 1 - payoff/premium, so positive =
+        # the seller won, the same sign as log(IV/RV) > 0.
+        # Synthetic: Black-Scholes ATM straddle, S * 2 * (2 N(sig sqrt(T)/2) - 1),
+        # no carry or dividends, at mid. Priced off the earnings-INCLUSIVE IV,
+        # which is what the straddle costs - the payoff includes any print.
+        # Exit = the last session on or before entry + n calendar days. pxAdj
+        # is split-adjusted, and the return is a ratio, so a split inside the
+        # window does not fake a move.
+        tenors <- c("10d" = 10, "30d" = 30, "60d" = 60, "90d" = 90, "6m" = 182, "1y" = 365)
+        ivcol  <- c("10d" = "iv10d", "30d" = "iv30d", "60d" = "iv60d",
+                    "90d" = "iv90d", "6m" = "iv6m", "1y" = "iv1yr")
+        S <- df$pxAdj
+        last_day <- max(df$tradeDate)
+        for (k in names(tenors)) {
+            n <- tenors[[k]]
+            iv <- if (ivcol[[k]] %in% names(df)) df[[ivcol[[k]]]] else rep(NA_real_, nrow(df))
+            prem <- S * 2 * (2 * pnorm(iv / 100 * sqrt(n / 365) / 2) - 1)
+            due <- df$tradeDate + n
+            ST <- S[findInterval(due, df$tradeDate)]
+            ST[due > last_day] <- NA           # trade not finished yet
+            df[[paste0("STR_", k)]] <- 1 - abs(ST - S) / prem
+        }
+        df <- df %>% mutate(across(c(starts_with("VRP_"), starts_with("NOW_"), starts_with("STR_")),
+                                   ~ if_else(is.finite(.x), .x, NA_real_)))
 
         # leads need the full history; trim only once they are computed
         df_full <- df
         df <- t_win(df)
 
-        h <- switch(t_vol_window, "30d" = "30", "60d" = "60", "90d" = "90",
-                    "6m" = "120", "1yr" = "252")
         zero <- list(type = "line", x0 = 0, x1 = 1, xref = "paper", y0 = 0, y1 = 0,
                      line = list(color = "gray40", dash = "dot", width = 1))
 
-        p1 <- plot_ly(df, x = ~tradeDate) %>%
-            add_lines(y = df[[paste0("VRP_", h)]], name = "realized (IV today / RV over the next n sessions)",
-                      line = list(color = "darkorange"),
-                      hovertemplate = "%{x}<br>realized %{y:.2f}<extra></extra>") %>%
-            add_lines(y = df[[paste0("NOW_", h)]], name = "now (IV today / RV today)",
-                      line = list(color = "steelblue"),
-                      hovertemplate = "%{x}<br>now %{y:.2f}<extra></extra>") %>%
-            layout(xaxis = list(title = ""),
-                   yaxis = list(title = paste0("log(IV / RV), ", t_vol_window)),
-                   shapes = list(zero))
-
         last_fin <- function(x) { x <- x[is.finite(x)]; if (length(x)) x[length(x)] else NA_real_ }
-        hs <- c("10", "30", "60", "90", "120", "252")
+        # entry date of the latest complete value: each horizon's latest trade
+        # starts on a different day (2026-12-08: the 60d one was entered 10-08,
+        # before the November selloff, the 30d one 11-06, after it), so the
+        # orange points are single trades from different regimes - say which
+        last_date <- function(x, dates) { i <- which(is.finite(x)); if (length(i)) dates[max(i)] else as.Date(NA) }
+        fmt_d <- function(x) ifelse(is.na(x), "-", format(x, "%Y-%m-%d"))
         # band: 25-75% of the realized premium over a window as long as the
         # displayed one, but ending at each horizon's last COMPLETE value. The
         # realized n-session premium stops n sessions before today, so cut at
         # the displayed window the 1y horizon had no values at all under a 1y
         # range (6m had 7), the quantiles came back NA and the ribbon broke.
         m <- t_range_months()
-        realized_win <- function(k) {
-            d <- df_full[is.finite(df_full[[paste0("VRP_", k)]]), ]
+        realized_win <- function(col) {
+            d <- df_full[is.finite(df_full[[col]]), ]
             if (!is.infinite(m) && nrow(d)) d <- d[d$tradeDate >= max(d$tradeDate) - m * 30.5, ]
-            d[[paste0("VRP_", k)]]
+            d[[col]]
         }
+
+        hs <- c("10", "30", "60", "90", "120", "252")
         vrp_term_structure <- tibble(
             horizon = factor(hs, levels = hs),
-            q25 = sapply(hs, function(k) quantile(realized_win(k), 0.25, na.rm = TRUE, names = FALSE)),
-            q75 = sapply(hs, function(k) quantile(realized_win(k), 0.75, na.rm = TRUE, names = FALSE)),
+            q05 = sapply(hs, function(k) quantile(realized_win(paste0("VRP_", k)), 0.05, na.rm = TRUE, names = FALSE)),
+            q95 = sapply(hs, function(k) quantile(realized_win(paste0("VRP_", k)), 0.95, na.rm = TRUE, names = FALSE)),
+            q25 = sapply(hs, function(k) quantile(realized_win(paste0("VRP_", k)), 0.25, na.rm = TRUE, names = FALSE)),
+            q75 = sapply(hs, function(k) quantile(realized_win(paste0("VRP_", k)), 0.75, na.rm = TRUE, names = FALSE)),
             current = sapply(hs, function(k) last_fin(df[[paste0("VRP_", k)]])),
+            # the RV window closes `lead` sessions after entry (90 uses 60d HV)
+            entry = do.call(c, lapply(hs, function(k) last_date(df[[paste0("VRP_", k)]], df$tradeDate))),
+            exit  = do.call(c, lapply(seq_along(hs), function(i) {
+                e <- entry[i]; lead_n <- c(10, 20, 60, 60, 120, 252)[i]
+                j <- match(e, df_full$tradeDate) + lead_n
+                if (is.na(j) || j > nrow(df_full)) as.Date(NA) else df_full$tradeDate[j] })),
             now = sapply(hs, function(k) last_fin(df[[paste0("NOW_", k)]])))
 
         # an NA corner (a horizon with no history at all) tears the fill polygon
-        p2 <- plot_ly(vrp_term_structure, x = ~horizon) %>%
+        p1 <- plot_ly(vrp_term_structure, x = ~horizon) %>%
+            add_ribbons(data = dplyr::filter(vrp_term_structure, is.finite(q05), is.finite(q95)),
+                        ymin = ~q05, ymax = ~q95,
+                        name = "realized 5-95%", visible = TRUE,
+                        line = list(width = 0),
+                        fillcolor = "rgba(0,255,0,0.15)",
+                        hovertemplate = "%{x}: 5-95%<extra></extra>") %>%
             add_ribbons(data = dplyr::filter(vrp_term_structure, is.finite(q25), is.finite(q75)),
                         ymin = ~q25, ymax = ~q75,
                         name = "realized IQR (25-75%)",
@@ -2441,13 +2492,71 @@ server <- function(input, output, session) {
             add_trace(y = ~current, name = "realized, latest complete",
                       line = list(color = "darkorange"), marker = list(color = "darkorange"),
                       type = "scatter", mode = "lines+markers",
-                      hovertemplate = "%{x} realized %{y:.2f}<extra></extra>") %>%
+                      text = sprintf("entered %s, RV through %s", fmt_d(vrp_term_structure$entry), fmt_d(vrp_term_structure$exit)),
+                      hovertemplate = "%{x} realized %{y:.2f}<br>%{text}<extra></extra>") %>%
             add_trace(y = ~now, name = "now, last",
                       line = list(color = "steelblue"), marker = list(color = "steelblue"),
                       type = "scatter", mode = "lines+markers",
                       hovertemplate = "%{x} now %{y:.2f}<extra></extra>") %>%
-            layout(xaxis = list(title = ""),
+            layout(xaxis = list(title = "RV horizon (sessions)"),
                    yaxis = list(title = "log(IV / RV)"),
+                   shapes = list(zero))
+
+        # Straddle panel. The MEAN is the number that pays: a short straddle's
+        # median is flattered by the many small wins and hides the tail. Entries
+        # are daily and overlap, so "~indep" = window span / horizon is the
+        # count of non-overlapping trades actually behind each point.
+        ks <- names(tenors)
+        str_ts <- tibble(
+            horizon = factor(ks, levels = ks),
+            q05  = sapply(ks, function(k) quantile(realized_win(paste0("STR_", k)), 0.05, na.rm = TRUE, names = FALSE)),
+            q95  = sapply(ks, function(k) quantile(realized_win(paste0("STR_", k)), 0.95, na.rm = TRUE, names = FALSE)),
+            # the one extreme worth keeping: the worst trade is what you size by
+            worst = sapply(ks, function(k) { x <- realized_win(paste0("STR_", k)); if (length(x)) min(x) else NA_real_ }),
+            q25  = sapply(ks, function(k) quantile(realized_win(paste0("STR_", k)), 0.25, na.rm = TRUE, names = FALSE)),
+            q75  = sapply(ks, function(k) quantile(realized_win(paste0("STR_", k)), 0.75, na.rm = TRUE, names = FALSE)),
+            mean = sapply(ks, function(k) { x <- realized_win(paste0("STR_", k)); if (length(x)) mean(x) else NA_real_ }),
+            win  = sapply(ks, function(k) { x <- realized_win(paste0("STR_", k)); if (length(x)) mean(x > 0) * 100 else NA_real_ }),
+            n    = sapply(ks, function(k) length(realized_win(paste0("STR_", k)))),
+            indep = sapply(ks, function(k) {
+                d <- df_full$tradeDate[is.finite(df_full[[paste0("STR_", k)]])]
+                if (!is.infinite(m) && length(d)) d <- d[d >= max(d) - m * 30.5]
+                if (length(d)) max(1, as.numeric(diff(range(d)) + tenors[[k]]) / tenors[[k]]) else NA_real_
+            }),
+            current = sapply(ks, function(k) last_fin(df[[paste0("STR_", k)]])),
+            entry = do.call(c, lapply(ks, function(k) last_date(df[[paste0("STR_", k)]], df$tradeDate))),
+            # exit = last session on or before entry + n days, as priced above
+            exit = do.call(c, lapply(seq_along(ks), function(i) {
+                e <- entry[i]; if (is.na(e)) return(as.Date(NA))
+                df_full$tradeDate[findInterval(e + tenors[[ks[i]]], df_full$tradeDate)] })))
+
+        p2 <- plot_ly(str_ts, x = ~horizon) %>%
+            add_ribbons(data = dplyr::filter(str_ts, is.finite(q05), is.finite(q95)),
+                        ymin = ~q05, ymax = ~q95,
+                        name = "short straddle 5-95%", visible = TRUE,
+                        line = list(width = 0),
+                        fillcolor = "rgba(148,0,211,0.12)",
+                        hovertemplate = "%{x}: 5-95%<extra></extra>") %>%
+            add_ribbons(data = dplyr::filter(str_ts, is.finite(q25), is.finite(q75)),
+                        ymin = ~q25, ymax = ~q75,
+                        name = "short straddle IQR (25-75%)",
+                        line = list(width = 0),
+                        fillcolor = "rgba(148,0,211,0.25)",
+                        hovertemplate = "%{x}: IQR<extra></extra>") %>%
+            add_trace(y = ~mean, name = "short straddle, mean",
+                      line = list(color = "black", dash = "dash"), marker = list(color = "black"),
+                      type = "scatter", mode = "lines+markers",
+                      # prebuilt text: a cbind() customdata is dropped by subplot()
+                      text = sprintf("seller wins %.0f%%<br>worst trade %+.0f%%<br>%d entries, ~%.1f independent",
+                                     str_ts$win, str_ts$worst * 100, str_ts$n, str_ts$indep),
+                      hovertemplate = "%{x} mean %{y:.0%}<br>%{text}<extra></extra>") %>%
+            add_trace(y = ~current, name = "short straddle, latest complete",
+                      line = list(color = "darkorange"), marker = list(color = "darkorange"),
+                      type = "scatter", mode = "lines+markers",
+                      text = sprintf("entered %s, closed %s", fmt_d(str_ts$entry), fmt_d(str_ts$exit)),
+                      hovertemplate = "%{x} latest %{y:.0%}<br>%{text}<extra></extra>") %>%
+            layout(xaxis = list(title = "IV tenor = holding period"),
+                   yaxis = list(title = "Short straddle return on premium", tickformat = ".0%"),
                    shapes = list(zero))
 
         p <- subplot(
@@ -2457,9 +2566,19 @@ server <- function(input, output, session) {
             margin = 0.06
         ) %>% layout(
             font = list(size = 16), showlegend = TRUE,
-            legend = list(orientation = "h", y = -0.12),
-            title = plot_title(paste0("Volatility risk premium - level and term structure | ",
-                                      "ORATS HV: 10 and 60 horizons only approximately matched"))
+            legend = list(orientation = "h", y = -0.2),
+            # one entry per subplot trace: 2 panels x (5-95, IQR, two lines)
+            updatemenus = list(list(
+                type = "buttons", direction = "right",
+                x = 0.5, xanchor = "center", y = 1.12, yanchor = "top",
+                pad = list(l = 0, r = 0, t = 0, b = 0),
+                buttons = list(
+                    list(label = "Hide 5-95%", method = "restyle",
+                         args = list("visible", list(FALSE, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, TRUE))),
+                    list(label = "Show All", method = "restyle",
+                         args = list("visible", list(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE)))))),
+            title = plot_title(paste0("Volatility risk premium: IV vs path RV | ",
+                                      "short ATM straddle held to horizon (synthetic, mid, earnings-incl. IV)"))
         )
         p
 
@@ -2521,184 +2640,101 @@ server <- function(input, output, session) {
     })
     
     output$ticker_plot_6 <- renderPlotly({
-        df <- ticker_df()
+        # Two cones (2026-12-08; replaced the current-bar + FF_60_30 time
+        # series). Both are distributions, so like the volatility cone they are
+        # pinned to a fixed 1y lookback and ignore Time Range.
+        # Left - forward factor, FF = spot IV / forward IV - 1: positive = the
+        # front is rich to the forward (backwardation); the +/-0.2 lines are the
+        # usual trade thresholds. ORATS prints 0 for a missing forward vol (8%).
+        # Right - 25d risk reversal / ATM per tenor, ex-earnings, the same skew
+        # the skew plot below ranks (normalised by ATM so a vol spike does not
+        # read as rich skew). ORATS labels by CALL delta: dlt75 = 25d put,
+        # dlt25 = 25d call. Positive = puts over calls.
+        cone_years <- 1
+        ff_k   <- c("ff_60_30", "ff_90_30", "ff_90_60", "ff_180_90")
+        ff_lab <- c("30d / fwd 30-60", "30d / fwd 30-90", "60d / fwd 60-90", "90d / fwd 90-180")
+        tn     <- c("10d", "30d", "60d", "90d", "6m", "1y")
+        sk_k   <- paste0("rr_", tn)
+        z <- function(x) na_if(x, 0)
+        df <- ticker_df() %>% mutate(
+            ff_60_30  = exErnIv30d / z(fexErn60_30) - 1,
+            ff_90_30  = exErnIv30d / z(fexErn90_30) - 1,
+            ff_90_60  = exErnIv60d / z(fexErn90_60) - 1,
+            ff_180_90 = exErnIv90d / z(fexErn180_90) - 1)
+        for (t in tn) {
+            atm <- df[[paste0("exErnIv", if (t == "1y") "1yr" else t)]]
+            df[[paste0("rr_", t)]] <- (z(df[[paste0("exErnDlt75Iv", t)]]) -
+                                       z(df[[paste0("exErnDlt25Iv", t)]])) / z(atm)
+        }
+        df <- df %>% mutate(across(all_of(c(ff_k, sk_k)), ~ if_else(is.finite(.x), .x, NA_real_))) %>%
+            dplyr::filter(tradeDate >= ticker_end() - cone_years * 365.25)
 
-        df_ff <- df %>% mutate(
-            # ORATS prints 0 for a missing forward vol (8% of rows)
-            ff_60_30 = exErnIv30d / na_if(fexErn60_30, 0) - 1,
-            ff_90_30 = exErnIv30d / na_if(fexErn90_30, 0) - 1,
-            ff_90_60 = exErnIv60d / na_if(fexErn90_60, 0) - 1,
-            ff_180_90 = exErnIv90d / na_if(fexErn180_90, 0) - 1
-        ) %>% t_win
+        q <- function(x, p) if (any(is.finite(x))) quantile(x, p, na.rm = TRUE, names = FALSE) else NA_real_
+        # the provisional delayed row has no wings: "current" = last finite value
+        last_fin <- function(x) { x <- x[is.finite(x)]; if (length(x)) x[length(x)] else NA_real_ }
+        pct_now <- function(x) { v <- last_fin(x); x <- x[is.finite(x)]
+            if (is.finite(v) && length(x)) mean(x <= v) * 100 else NA_real_ }
+        cone_tbl <- function(keys, labs) tibble(
+            x = factor(labs, levels = labs),
+            q05 = sapply(keys, function(k) q(df[[k]], 0.05)),
+            q25 = sapply(keys, function(k) q(df[[k]], 0.25)),
+            med = sapply(keys, function(k) q(df[[k]], 0.50)),
+            q75 = sapply(keys, function(k) q(df[[k]], 0.75)),
+            q95 = sapply(keys, function(k) q(df[[k]], 0.95)),
+            current = sapply(keys, function(k) last_fin(df[[k]])),
+            pct = sapply(keys, function(k) pct_now(df[[k]])))
+        cone_panel <- function(cone, rgb, col, ytitle) {
+            ok <- dplyr::filter(cone, is.finite(q05), is.finite(q95), is.finite(q25), is.finite(q75))
+            plot_ly(cone, x = ~x) %>%
+                add_ribbons(data = ok, ymin = ~q05, ymax = ~q95, name = "5-95%",
+                            line = list(width = 0), fillcolor = sprintf("rgba(%s,0.15)", rgb),
+                            visible = TRUE, hovertemplate = "%{x}: 5-95%<extra></extra>") %>%
+                add_ribbons(data = ok, ymin = ~q25, ymax = ~q75, name = "IQR (25-75%)",
+                            line = list(width = 0), fillcolor = sprintf("rgba(%s,0.3)", rgb),
+                            hovertemplate = "%{x}: IQR<extra></extra>") %>%
+                add_trace(y = ~med, name = "median", type = "scatter", mode = "lines",
+                          line = list(color = "grey35", dash = "dash", width = 1.2),
+                          hovertemplate = "%{x} median %{y:.2f}<extra></extra>") %>%
+                add_trace(y = ~current, name = "current", type = "scatter", mode = "lines+markers",
+                          line = list(color = col), marker = list(color = col, size = 9),
+                          customdata = ~pct,
+                          hovertemplate = "%{x} now %{y:.2f}<br>%{customdata:.0f}th pct (1y)<extra></extra>") %>%
+                layout(xaxis = list(title = ""), yaxis = list(title = ytitle))
+        }
+        ff_cone <- cone_tbl(ff_k, ff_lab)
+        sk_cone <- cone_tbl(sk_k, tn)
+        validate(need(any(is.finite(ff_cone$current)) || any(is.finite(sk_cone$current)),
+                      "No forward-factor or skew data for this ticker."))
+        p1 <- cone_panel(ff_cone, "0,128,128", "teal", "Forward factor (spot IV / fwd IV - 1)")
+        p2 <- cone_panel(sk_cone, "214,39,40", "#d62728", "25d RR / ATM (put - call)")
 
-        p1 <- plot_ly(df_ff %>% tail(1) %>% dplyr::select(ticker,ff_60_30:ff_180_90) %>% pivot_longer(-ticker) %>% 
-            mutate(name=factor(name, levels=c("ff_60_30", "ff_90_30", "ff_90_60", "ff_180_90"))),
-        x = ~name, y = ~value, type = "bar") %>%
+        # +/-0.2 FF thresholds on the left panel only (paper refs would span both)
+        hline <- function(y) list(type = "line", xref = "x", yref = "y",
+                                  x0 = -0.5, x1 = length(ff_lab) - 0.5, y0 = y, y1 = y,
+                                  line = list(color = "red", dash = "dash", width = 1))
+        zero2 <- list(type = "line", xref = "x2", yref = "y2",
+                      x0 = -0.5, x1 = length(tn) - 0.5, y0 = 0, y1 = 0,
+                      line = list(color = "gray40", dash = "dot", width = 1))
+        vis <- function(mm) list(mm, TRUE, TRUE, TRUE, mm, TRUE, TRUE, TRUE)
+        subplot(p1, p2, titleX = TRUE, titleY = TRUE, margin = 0.06) %>%
             layout(
-                shapes = list(
-                    # x1 = Inf serialises to null and the line never drew
-                    list(type = "line", xref = "paper",
-                         x0 = 0, x1 = 1,
-                         y0 = 0.2, y1 = 0.2,
-                         line = list(color = "red", dash = "dash")),
-                    list(type = "line", xref = "paper",
-                         x0 = 0, x1 = 1,
-                         y0 = -0.2, y1 = -0.2,
-                         line = list(color = "red", dash = "dash"))
-                ),
-                xaxis = list(title = ""), yaxis = list(title = "Forward Factor"),
-                legend = list(x = 0.1, y = 0.9),font = list(size = 16)
-            ) 
-        p2 <- plot_ly(
-            df_ff,
-            x = ~tradeDate,
-            y = ~ff_60_30,
-            type = "scatter",
-            mode = "lines+markers",
-            hovertemplate = "Date: %{x}<br>FF: %{y:,}<extra></extra>"
-        ) %>%
-            layout(
-                shapes = list(
-                    list(type = "line",
-                         x0 = min(df_ff$tradeDate), x1 = max(df_ff$tradeDate),
-                         y0 = 0.2, y1 = 0.2,
-                         line = list(color = "red", dash = "dash")),
-                    list(type = "line",
-                         x0 = min(df_ff$tradeDate), x1 = max(df_ff$tradeDate),
-                         y0 = -0.2, y1 = -0.2,
-                         line = list(color = "red", dash = "dash"))
-                ),
-                xaxis = list(title = ""),
-                yaxis = list(title = "FF_60_30")
-            )
-        p <- subplot(
-            p1, p2,
-            #shareX = TRUE,
-            titleX = TRUE,
-            titleY = TRUE,
-            margin = 0.06   
-        ) %>% layout(
-            font = list(size = 16), showlegend = FALSE,
-            title = plot_title("Forward volatility factors")
-        )
-        p
+                shapes = list(hline(0.2), hline(-0.2), zero2),
+                font = list(size = 16), showlegend = FALSE,
+                title = plot_title("Forward factors | 25d skew by tenor - cones, fixed 1y lookback, ignore Time Range"),
+                updatemenus = list(list(
+                    type = "buttons", direction = "right",
+                    x = 0.5, xanchor = "center", y = 1.12, yanchor = "top",
+                    pad = list(l = 0, r = 0, t = 0, b = 0),
+                    buttons = list(
+                        list(label = "Hide 5-95%", method = "restyle", args = list("visible", vis(FALSE))),
+                        list(label = "Show All",     method = "restyle", args = list("visible", vis(TRUE)))))))
     })
     
-    output$ticker_plot_7 <- renderPlotly({
-        t_dte <- t_dte_num()
-        t_profit <- input$t_profit
-        df <- ticker_df()
+    # 2026-12-08: ticker_plot_7 (VRP vs RV percentile scatter + cumulative
+    # straddle PnL) removed. Both axes shared RV20 (within-ticker rho -0.80, a
+    # construction artefact) and neither predicted the next month (rho +0.08 /
+    # +0.07 vs +0.19 for IV/RV now). The VRP and straddle cones replace it.
 
-        # was a hardcoded 1y tail; now follows the Time Range selector
-        df <- df %>% t_win %>% mutate(trace_days = factor(round(as.numeric(last(tradeDate)-tradeDate)/90)))
-        
-        today_dot <- df %>% tail(1)
-        p1 <-  plot_ly( df,
-            x = ~rvPctile1y,
-            y = ~VRP,
-            text = ~tradeDate,
-            type = "scatter",
-            mode = "markers",
-            hovertemplate = paste(
-                "Date: %{text}<br>"
-            ),
-            marker = list(
-                size=12,
-                color = ~trace_days,
-                colorscale = "Blues",
-                colorbar = list(title = "Value")
-            )
-        ) %>% add_markers(
-            x = today_dot$rvPctile1y,
-            y = today_dot$VRP,
-            marker = list(size = 18,color = "orange", line = list(color = "black",  width = 2  )) 
-        )
-        
-        df <- df %>% group_by(ticker) %>% arrange(tradeDate) %>% mutate(
-            expiryDate1 = case_when(dtExM1 > 0 ~ tradeDate + dtExM1 - 1, TRUE ~ NA),
-            expiryDate2 = case_when(dtExM2 > 0 ~ tradeDate + dtExM2 - 1, TRUE ~ NA),
-            .after = tradeDate)
-        
-        df <- df %>% arrange(tradeDate) %>% mutate(pxAtmIvM1 = pxAtmIv[match(expiryDate1, tradeDate)], pxAtmIvM2 = pxAtmIv[match(expiryDate2, tradeDate)] ,.after = pxAtmIv) %>% ungroup
-        df <- df %>% arrange(tradeDate) %>% mutate(pxAtmIvM1 = case_when(is.na(pxAtmIvM1) ~ pxAtmIv[match(expiryDate1-1, tradeDate)], TRUE ~ pxAtmIvM1), pxAtmIvM2 = case_when(is.na(pxAtmIvM2) ~ pxAtmIv[match(expiryDate2-1, tradeDate)], TRUE ~ pxAtmIvM2),.after = pxAtmIv) %>% ungroup
-        # A straddle held across a split settles an unadjusted strike against
-        # a price on the new share basis. Exclude those by the split sessions
-        # split_adjust() located - known at entry, unlike the old filter here,
-        # which dropped any trade whose underlying moved more than ~10% x
-        # sqrt(days) by expiry: a gate on the outcome that deleted the best
-        # genuine long-straddle results along with the splits.
-        jumps <- attr(ticker_df()$pxAdj, "jumps")
-        spans <- function(from, to) vapply(seq_along(from), function(i)
-            is.finite(to[i]) && any(jumps > from[i] & jumps <= to[i]), NA)
-        df <- df %>% mutate(span1 = spans(tradeDate, expiryDate1),
-                            span2 = spans(tradeDate, expiryDate2))
-        df <- df %>% mutate(
-            straProM1 = abs(pxAtmIvM1 - hiStrikeM1) - straPxM1, 
-            straProM2 = abs(pxAtmIvM2 - hiStrikeM2) - straPxM2,
-            straRetM1 = straProM1 / pxAtmIv, 
-            straRetM2 = straProM2 / pxAtmIv) %>%  
-            mutate(
-                straProM1 = case_when(span1 | straPxM1 > pxAtmIv*10 | straPxM1 == 0 | dtExM1 == 1 ~ NA, TRUE ~ straProM1),
-                straProM2 = case_when(span2 | straPxM2 > pxAtmIv*10 | straPxM2 == 0 | dtExM2 == 1 ~ NA, TRUE ~ straProM2),
-                straRetM1 = case_when(span1 | straPxM1 > pxAtmIv*10 | straPxM1 == 0 | dtExM1 == 1 ~ NA, TRUE ~ straRetM1),
-                straRetM2 = case_when(span2 | straPxM2 > pxAtmIv*10 | straPxM2 == 0 | dtExM2 == 1 ~ NA, TRUE ~ straRetM2)#,
-            )
-        if(t_profit == "Percentage") {
-            df <- df %>% filter(dtExM1 == t_dte) %>% 
-                mutate(PnL1 = cumsum(replace_na(straRetM1, 0))*100, 
-                       PnL2 = cumsum(replace_na(straRetM2, 0))*100)
-        } else {
-            df <- df %>% filter(dtExM1 == t_dte) %>% 
-                mutate(PnL1 = cumsum(replace_na(straProM1, 0))*100,
-                       PnL2 = cumsum(replace_na(straProM2, 0))*100)
-        }
-
-        # Sharpe of the two PnL lines, computed on the increments actually
-        # drawn, so it always describes the curve on screen (periods with no
-        # usable straddle enter as a flat 0, exactly as they do in the cumsum).
-        # This series is one observation per expiry cycle at the chosen DTE,
-        # not daily, so annualise from the observed sampling frequency rather
-        # than assuming 252. Percentage and Dollars give slightly different
-        # numbers on purpose: Percentage divides each period by that day's
-        # price, so the two series are not proportional.
-        sharpe <- function(pnl) {
-            r <- diff(c(0, pnl)); r <- r[is.finite(r)]
-            yrs <- as.numeric(diff(range(df$tradeDate))) / 365.25
-            if (length(r) < 3 || yrs <= 0 || sd(r) == 0) return(NA_real_)
-            mean(r) / sd(r) * sqrt(length(r) / yrs)
-        }
-        sr <- sprintf("Sharpe  M1 %.2f   M2 %.2f", sharpe(df$PnL1), sharpe(df$PnL2))
-
-        p2 <- plot_ly(df,
-            x = ~tradeDate) %>%
-            add_lines(y = ~PnL1, name = "PnL1", line = list(color = "darkgray")) %>%
-            add_lines(y = ~PnL2, name = "PnL2", line = list(color = "lightgray")) %>%
-            layout(
-                xaxis = list(title = ""),
-                # both branches scale by 100: percent for returns, the 100x
-                # contract multiplier for dollars. Name which one is on screen.
-                yaxis = list(title = if (t_profit == "Percentage")
-                                 "Straddle PnL (%)" else "Straddle PnL ($/contract)")
-            )
-        
-        p <- subplot(
-            p1, p2,
-            titleX = TRUE,
-            titleY = TRUE,
-            margin = 0.06   
-        ) %>% layout(
-            font = list(size = 16), showlegend = FALSE,
-            title = plot_title("VRP vs RV percentile | cumulative straddle PnL"),
-            # Sharpe on the chart itself, over the PnL panel on the right
-            annotations = list(list(
-                text = sr, xref = "paper", yref = "paper",
-                x = 1, xanchor = "right", y = 1.02, yanchor = "bottom",
-                showarrow = FALSE, font = list(size = 14)))
-        )
-        p
-    })
-    
-    
     # ---- Ticker tab: vol surface z-scores and skew history ----
     # The ex-earnings surface as a tenor x delta grid (see cols_to_extract for
     # the call-delta convention). ATM is the exErnIv column of the same tenor.
