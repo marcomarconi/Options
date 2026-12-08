@@ -731,8 +731,27 @@ ui <- fillPage(
                                                             "Put skew percentile (25d RR / ATM)" = "skewPct",
                                                             "Term percentile (30d / 90d IV)" = "termPct"),
                                                 selected = "vrpScore"),
+                                    # how many names the whole Dashboard screens (top N by liquidity
+                                    # after the gates): Candidates, maps, heatmap and Screen alike
+                                    textInput("scr_n_tickers", "Tickers to show", value = 50),
                                     textInput("cand_n_labels", "Tickers to label", value = 20),
                                     checkboxInput("cand_hide_wide", "Hide wide markets (width > 2x median)", value = FALSE),
+                                    # the heatmap below the pair: which names, in which order
+                                    selectInput("heat_rank", "Heatmap: rank by",
+                                                choices = list(
+                                                    "Most unusual (premium + surface tails)" = "unusual",
+                                                    "Rich only (high tails)" = "rich",
+                                                    "Movers (this week's tails)" = "movers",
+                                                    "vrp_etf_v2 score" = "vrp",
+                                                    "Single column" = c("IV/RV20" = "ivrv_pct", "IV/RV252" = "hm_ivrv252",
+                                                                        "IV level" = "iv_pct", "Straddle/fcst" = "hm_strarich",
+                                                                        "Skew" = "skewPct", "Term 30/90" = "termPct",
+                                                                        "Vol-of-vol" = "hm_vov", "RV20" = "hm_rv20",
+                                                                        "RV5/RV20" = "hm_rv5_20", "\u0394 IV/RV 5d" = "hm_d5_ivrv",
+                                                                        "\u0394 IV 5d" = "hm_d5_iv", "\u0394 skew 5d" = "hm_d5_skew")),
+                                                selected = "unusual"),
+                                    textInput("heat_n", "Heatmap rows (plus held names)", value = 30),
+                                    checkboxInput("heat_cluster", "Heatmap: group similar profiles", value = TRUE),
                                     h3("Screen"),
                                     # single names dominate option volume, so
                                     # without this every top-N list is stocks
@@ -747,7 +766,6 @@ ui <- fillPage(
                                                 selected = "ivPctile1y"),
                                     selectInput("scr_yvar", "Screen Y", choices = screen_vars,
                                                 selected = "VRPzscore"),
-                                    textInput("scr_n_tickers", "Tickers to show", value = 50),
                                     # a floor screens on liquidity itself rather
                                     # than just taking the N most liquid; median
                                     # avgOptVolu20d is ~100, p90 ~4800
@@ -783,7 +801,35 @@ ui <- fillPage(
                                             column(6, plotlyOutput("cand_plot_left", height = "600px")),
                                             column(6, plotlyOutput("cand_plot_right", height = "600px"))
                                         ),
-                                        DTOutput("cand_tbl"),
+                                        helpText("Ideal-trade maps: each trade's two conditions on the axes, the ideal in the green corner. ",
+                                                 "Left, long ATM calendar (sell ~30d, buy ~60d): forward factor 30/60 (the ff_calendar_v2 signal, ",
+                                                 "red line at its 0.2 threshold) against bid/ask width, tight at the bottom - that study found the ",
+                                                 "gross edge is about one spread wide (passive fills only), so backwardation in a wide market is not a trade. ",
+                                                 "Colour: back-month IV percentile (bright = cheap leg to buy). Right, credit vertical: the 25d strike's ",
+                                                 "IV over ATM (how rich the strike you sell is) against how cheap the 5d wing is relative to it, both ",
+                                                 "against the name's own history; colour is IV/RV pct, the level half of the trade. Descriptive only: ",
+                                                 "skew_verticals / skew_v3 / otm_verticals found smile shape did not rank real vertical P&L."),
+                                        fluidRow(
+                                            column(6, plotlyOutput("cal_plot", height = "600px")),
+                                            column(6,
+                                                   radioButtons("vert_side", NULL, inline = TRUE,
+                                                                choices = c("Put spreads" = "put", "Call spreads" = "call"),
+                                                                selected = "put"),
+                                                   plotlyOutput("vert_plot", height = "570px"))
+                                        ),
+                                        tabsetPanel(id = "cand_view",
+                                            tabPanel("Heatmap",
+                                                helpText("Every cell is a percentile against the name's OWN last N sessions (sidebar lookback): ",
+                                                         "red = high in its own history, blue = low, grey = not enough history. ",
+                                                         "Premium: IV30/RV20, IV30/RV252 (rich against the long run too, not just a quiet month), ",
+                                                         "IV30 level, front straddle / ORATS forecast straddle. Surface: 25d RR/ATM skew, ",
+                                                         "30/90 term (high = front rich), vol-of-vol. Realised: RV20 level and RV5/RV20 (path risk; ",
+                                                         "context, not ranked). This week: the 5-session change ranked against the name's own ",
+                                                         "5-session changes (50 = an ordinary week; ranked only under Movers). ",
+                                                         "\u25CF = open position (pinned on top, read from the Journal book); the number after ",
+                                                         "the ticker is the vrp score. Click a row to open it in the Chain tab."),
+                                                uiOutput("cand_heat_ui")),
+                                            tabPanel("Full table", DTOutput("cand_tbl"))),
                                         h1("Screen", style = "color: darkgray;"),
                                         helpText("Any column against any other, coloured by the vrp score; the top of the score ",
                                                  "and the 5% tails on either axis are labelled. Click a point to open that ticker in the Ticker tab."),
@@ -828,8 +874,9 @@ ui <- fillPage(
                                            # IV vs ORATS RV on the left, the same IV against the
                                            # OHLC range estimators on the right
                                            fluidRow(
-                                               column(6, plotlyOutput("ticker_plot_2")),
-                                               column(6, plotlyOutput("ticker_plot_rv_est"))
+                                               # taller: the right one carries the overnight-share and trend strips
+                                               column(6, plotlyOutput("ticker_plot_2", height = "620px")),
+                                               column(6, plotlyOutput("ticker_plot_rv_est", height = "620px"))
                                            ),
                                            plotlyOutput("ticker_plot_regime"),
                                            plotlyOutput("ticker_plot_3"),
@@ -838,7 +885,8 @@ ui <- fillPage(
                                            plotlyOutput("ticker_plot_6"),
                                            plotlyOutput("ticker_plot_7"),
                                            plotlyOutput("ticker_plot_surface", height = "460px"),
-                                           plotlyOutput("ticker_plot_skew", height = "560px")
+                                           plotlyOutput("ticker_plot_skew", height = "560px"),
+                                           plotlyOutput("ticker_plot_vert", height = "560px")
                                        )
                                    )
                             )
@@ -998,7 +1046,9 @@ ui <- fillPage(
                                         # everything else runs the full width.
                                         fluidRow(
                                             column(5,
-                                                   h4("Where the complex sits today"),
+                                                   # the CBOE files are daily closes: say WHICH close,
+                                                   # since mid-session "today" is really the prior one
+                                                   h4(textOutput("vix_asof", inline = TRUE)),
                                                    DT::dataTableOutput("vix_tbl_monitor")),
                                             column(7, plotlyOutput("vix_plot_curve",
                                                                    height = "520px"))
@@ -1359,6 +1409,250 @@ server <- function(input, output, session) {
         open_in_chain(cand_tbl_df()$ticker[input$cand_tbl_rows_selected])
     })
 
+    # ---- Dashboard: candidates heatmap ----
+    # One row per name, one column per dimension, every cell a percentile
+    # against the name's OWN last n sessions (sidebar lookback) - no raw
+    # values, no cross-sectional ranks, so one 0-100 scale reads across the
+    # grid. Groups: premium and surface decide "most unusual"; realised is
+    # context (risk, not premium); this-week is ranked only under "Movers".
+    heat_cols <- tibble::tribble(
+        ~col,          ~lab,            ~grp,
+        "ivrv_pct",    "IV/RV20",       "premium",
+        "hm_ivrv252",  "IV/RV252",      "premium",
+        "iv_pct",      "IV level",      "premium",
+        "hm_strarich", "Straddle/fcst", "premium",
+        "skewPct",     "Skew",          "surface",
+        "termPct",     "Term 30/90",    "surface",
+        "hm_vov",      "Vol-of-vol",    "surface",
+        "hm_rv20",     "RV20",          "realised",
+        "hm_rv5_20",   "RV5/RV20",      "realised",
+        "hm_d5_ivrv",  "Δ IV/RV 5d", "this week",
+        "hm_d5_iv",    "Δ IV 5d",    "this week",
+        "hm_d5_skew",  "Δ skew 5d",  "this week")
+    heat_scored <- heat_cols$col[heat_cols$grp %in% c("premium", "surface")]
+    heat_week   <- heat_cols$col[heat_cols$grp == "this week"]
+
+    # the open book, re-read on every render so a fill shows up without a
+    # restart; a missing or unreadable file just means nothing is pinned
+    positions_file <- "/home/marco/trading/Journal/book/positions.toml"
+    held_tickers <- function() {
+        l <- tryCatch(readLines(positions_file, warn = FALSE), error = function(e) character(0))
+        m <- regmatches(l, regexec('^\\s*ticker\\s*=\\s*"([^"]+)"', l))
+        unique(toupper(vapply(Filter(length, m), `[`, "", 2)))
+    }
+
+    heat_df <- reactive({
+        n <- norm_n(); mode <- input$heat_rank; if (is.null(mode)) mode <- "unusual"
+        n_rows <- suppressWarnings(as.integer(input$heat_n)); if (!isTRUE(n_rows > 0)) n_rows <- 30L
+        base <- cand_df()
+        held_tk <- held_tickers()
+        # held names the screen did not pick (other universe, below the
+        # top-N, filtered as wide) still get a row: their percentiles come
+        # from the same cache, their vrp score is NA (it is a rank within
+        # the screen, and they are not in it)
+        out_held <- setdiff(held_tk, base$ticker)
+        if (length(out_held)) {
+            extra <- roll_for(out_held, n) %>% dplyr::filter(tradeDate == input$date)
+            base <- dplyr::bind_rows(base, extra)
+        }
+        m <- as.matrix(base[, heat_cols$col])
+        ext <- function(cols) { x <- m[, cols, drop = FALSE]; rowMeans(abs(x - 50), na.rm = TRUE) }
+        tails <- function(cols, hi_only = FALSE) {
+            x <- m[, cols, drop = FALSE]
+            rowSums(if (hi_only) x >= 90 else (x >= 90 | x <= 10), na.rm = TRUE)
+        }
+        base$no_hist <- rowSums(is.finite(m[, heat_scored, drop = FALSE])) == 0
+        base <- base %>% mutate(
+            score = switch(mode,
+                unusual = tails(heat_scored) + ext(heat_scored) / 100,
+                rich    = tails(heat_scored, TRUE) + rowMeans(m[, heat_scored, drop = FALSE], na.rm = TRUE) / 1000,
+                movers  = tails(heat_week) + ext(heat_week) / 100,
+                vrp     = vrpScore,
+                # any single column, highest first
+                m[, mode]),
+            held = ticker %in% held_tk)
+        pinned <- base %>% dplyr::filter(held) %>% arrange(match(ticker, held_tk))
+        top <- base %>% dplyr::filter(!held, !no_hist, is.finite(score)) %>%
+            arrange(desc(score)) %>% head(n_rows)
+        # group like profiles together; the levels only, unless the week is
+        # what is being ranked. NA reads as 50 (ordinary), not as an outlier.
+        if (isTRUE(input$heat_cluster) && nrow(top) >= 3) {
+            cc <- if (mode == "movers") heat_cols$col else setdiff(heat_cols$col, heat_week)
+            x <- as.matrix(top[, cc]); x[!is.finite(x)] <- 50
+            top <- top[hclust(dist(x), method = "ward.D2")$order, ]
+        }
+        list(rows = dplyr::bind_rows(pinned, top), n_pinned = nrow(pinned),
+             n_nohist = sum(base$no_hist & !base$held), n = n, mode = mode)
+    })
+
+    output$cand_heat_ui <- renderUI({
+        h <- heat_df()
+        plotlyOutput("cand_heat", height = paste0(170 + 22 * nrow(h$rows), "px"))
+    })
+    output$cand_heat <- renderPlotly({
+        h <- heat_df(); d <- h$rows
+        validate(need(nrow(d) > 0, "No names with enough history for the heatmap."))
+        ylab <- paste0(if_else(d$held, "● ", ""), d$ticker,
+                       if_else(is.finite(d$vrpScore), sprintf("  %.2f", d$vrpScore), "  –"))
+        z <- as.matrix(d[, heat_cols$col]); dimnames(z) <- NULL
+        txt <- expand.grid(r = seq_len(nrow(z)), c = seq_len(ncol(z)))
+        txt$x <- heat_cols$lab[txt$c]; txt$y <- ylab[txt$r]
+        txt$v <- z[cbind(txt$r, txt$c)]
+        txt$s <- if_else(is.finite(txt$v), sprintf("%.0f", txt$v), "")
+        # dark text on the pale middle, white on the saturated tails
+        txt$col <- if_else(is.finite(txt$v) & abs(txt$v - 50) > 35, "white", "gray20")
+        # thick white lines between the four groups, and under the pinned block
+        bnd <- which(diff(match(heat_cols$grp, unique(heat_cols$grp))) != 0) - 0.5
+        shp <- lapply(bnd, function(b) list(type = "line", x0 = b, x1 = b, y0 = 0, y1 = 1, yref = "paper",
+                                            line = list(color = "white", width = 5)))
+        if (h$n_pinned > 0 && h$n_pinned < nrow(d))
+            shp <- c(shp, list(list(type = "line", x0 = 0, x1 = 1, xref = "paper",
+                                    y0 = h$n_pinned - 0.5, y1 = h$n_pinned - 0.5,
+                                    line = list(color = "gray40", width = 2))))
+        grp_mid <- tapply(seq_len(nrow(heat_cols)) - 1, factor(heat_cols$grp, unique(heat_cols$grp)), mean)
+        ann <- lapply(names(grp_mid), function(g) list(x = grp_mid[[g]], y = 1, yref = "paper", yanchor = "bottom",
+                                                       yshift = 28, text = paste0("<b>", g, "</b>"),
+                                                       showarrow = FALSE, font = list(color = "gray40")))
+        mode_lab <- c(unusual = "most unusual (tails in premium + surface)", rich = "rich only (high tails)",
+                      movers = "movers (tails in this week)", vrp = "vrp score")
+        ttl <- paste0("Own-history percentiles, ", h$n, " sessions - ranked by ",
+                      if (h$mode %in% names(mode_lab)) mode_lab[[h$mode]]
+                      else heat_cols$lab[match(h$mode, heat_cols$col)],
+                      if (h$n_nohist > 0) paste0("  (", h$n_nohist, " names lack the history, not shown)") else "")
+        plot_ly(source = "heat") %>%
+            add_heatmap(x = heat_cols$lab, y = ylab, z = z, zmin = 0, zmax = 100,
+                        colorscale = list(c(0, "#2166ac"), c(0.1, "#67a9cf"), c(0.5, "#f7f7f7"),
+                                          c(0.9, "#ef8a62"), c(1, "#b2182b")),
+                        xgap = 1, ygap = 1, colorbar = list(title = "pct", len = 0.5),
+                        hovertemplate = "%{y}<br>%{x}: %{z:.0f}<extra></extra>") %>%
+            add_trace(data = txt, x = ~x, y = ~y, text = ~s, type = "scatter", mode = "text",
+                      textfont = list(size = 11, color = ~col), hoverinfo = "skip", showlegend = FALSE) %>%
+            layout(xaxis = list(side = "top", title = "", type = "category",
+                                categoryorder = "array", categoryarray = heat_cols$lab, fixedrange = TRUE,
+                                range = c(-0.5, nrow(heat_cols) - 0.5)),
+                   # explicit reversed range: autorange pads a category axis with empty rows
+                   yaxis = list(title = "", type = "category", range = c(nrow(d) - 0.5, -0.5),
+                                categoryorder = "array", categoryarray = ylab, fixedrange = TRUE),
+                   # NA cells are left transparent: grey reads as "no history"
+                   plot_bgcolor = "#d9d9d9", shapes = shp, annotations = ann,
+                   margin = list(t = 110), font = list(size = 12),
+                   title = plot_title(ttl))
+    })
+    # a click anywhere on a row opens that name in the Chain tab, like the table
+    observeEvent(event_data("plotly_click", source = "heat"), {
+        e <- event_data("plotly_click", source = "heat")
+        open_in_chain(sub("^● ", "", sub("  .*$", "", e$y)))
+    })
+
+    # ---- Dashboard: ideal-trade maps (calendar, vertical) ----
+    # Each map puts the trade's two conditions on the axes so the ideal sits
+    # in one corner. Both click through to the Chain tab like the pair above.
+    corner_note <- function(x, y, txt, xa, ya, col)
+        list(x = x, y = y, xref = "paper", yref = "paper", text = txt, showarrow = FALSE,
+             xanchor = xa, yanchor = ya, font = list(color = col, size = 12),
+             bgcolor = "rgba(255,255,255,0.8)", borderpad = 2)
+
+    # Calendar: long ATM calendar (sell ~30d, buy ~60d). y = forward factor
+    # (front IV over the 30->60 forward vol, minus 1; > 0 = backwardation),
+    # the ff_calendar_v2 signal, threshold 0.2. x = bid/ask width in vol
+    # points (log), tight at the left: that study found the gross edge is about one
+    # spread wide, so a backwardated name with a wide market is not a trade.
+    # The ideal corner is top-left.
+    output$cal_plot <- renderPlotly({
+        df <- cand_df() %>% dplyr::filter(is.finite(ff_30_60), is.finite(mktWidthVol), mktWidthVol > 0)
+        validate(need(nrow(df) > 0, "No forward factor / width on this day."))
+        ff_lo <- -0.5; ff_hi <- 1.0
+        med_w <- median(df$mktWidthVol)
+        n_lab <- suppressWarnings(as.integer(input$cand_n_labels)); if (!isTRUE(n_lab >= 0)) n_lab <- 20
+        df <- df %>% mutate(
+            yv = pmin(pmax(ff_30_60, ff_lo), ff_hi),
+            label = if_else((ff_30_60 >= 0.2 & mktWidthVol <= med_w) |
+                            ticker %in% head(ticker[order(-ff_30_60)], ceiling(n_lab / 2)), ticker, ""),
+            sz = 6 + 3 * pmax(log10(pmax(avgOptVolu20d, 1)) - 2, 0))
+        wr <- range(df$mktWidthVol)
+        shp <- list(guide(0, 1, 0, 0, xref = "paper", col = "lightgray"),
+                    guide(0, 1, 0.2, 0.2, xref = "paper", dash = "dash", col = "firebrick"),
+                    # shapes on a log axis take raw values here (annotations would want log10)
+                    guide(med_w, med_w, 0, 1, yref = "paper", col = "gray"))
+        ann <- list(
+            corner_note(0, 1, "<b>ideal long calendar</b><br>backwardated + tight market", "left", "top", "seagreen"),
+            corner_note(1, 1, "backwardated but wide:<br>the spread eats the edge", "right", "top", "firebrick"),
+            corner_note(0, 0, "contango:<br>no long calendar", "left", "bottom", "gray"))
+        plot_ly(df, x = ~mktWidthVol, y = ~yv, type = "scatter", mode = "markers+text",
+                text = ~label, textposition = "top center", textfont = list(size = 11),
+                hovertext = ~sprintf(paste0("%s  (%s)<br>FF 30/60 %+.2f   iv30 %.1f  iv60 %.1f<br>",
+                                            "width %.1f vol pts (median %.1f)   back 60d IV pct %.0f<br>%s"),
+                                     ticker, class, ff_30_60, exErnIv30d, exErnIv60d,
+                                     mktWidthVol, med_w, back_pct_60, flags),
+                customdata = ~ticker, source = "cand",
+                marker = list(size = ~sz, opacity = 0.85, color = ~back_pct_60,
+                              colorscale = "Viridis", cmin = 0, cmax = 100,  # dark = 0, bright = 100
+                              showscale = TRUE, colorbar = list(title = "back 60d<br>IV pct"),
+                              line = list(width = 0.5, color = "gray30")),
+                hovertemplate = "%{hovertext}<extra></extra>") %>%
+            layout(# headroom at the top so the edge names' labels are not cut
+                   yaxis = list(title = "Forward factor 30/60 = IV30 / fwd vol(30->60) - 1  (> 0 backwardation)",
+                                range = c(ff_lo - 0.03, ff_hi + 0.10), zeroline = FALSE),
+                   # log, tight markets at the left: the ideal corner is top-left
+                   xaxis = list(title = "Bid/ask width, vol pts (log, tight at left)", type = "log",
+                                range = log10(c(wr[1] * 0.8, wr[2] * 1.25)), zeroline = FALSE,
+                                tickvals = c(0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100),
+                                ticktext = c("0.1", "0.2", "0.5", "1", "2", "5", "10", "20", "50", "100")),
+                   shapes = shp, annotations = ann, font = list(size = 13),
+                   title = plot_title("Ideal calendar? Forward factor vs market width"))
+    })
+
+    # Vertical: the smile between the two strikes of a credit vertical,
+    # ranked against the name's own history. x = body (25d IV / ATM: how rich
+    # the strike you sell is), y = tail CHEAPNESS (100 - pct of 5d / 25d: how
+    # cheap the strike you buy is). Top-right = sell the spread. Colour =
+    # IV/RV pct, the level half of the trade (a credit vertical is net short
+    # vega). Calls mirror it for names with inverted skew.
+    output$vert_plot <- renderPlotly({
+        side <- if (identical(input$vert_side, "call")) "call" else "put"
+        bc <- paste0("vt_", side, "_body"); tc <- paste0("vt_", side, "_tail")
+        df <- cand_df() %>% mutate(xv = .data[[bc]], yv = 100 - .data[[tc]],
+                                   body_raw = .data[[paste0(bc, "_raw")]], tail_raw = .data[[paste0(tc, "_raw")]]) %>%
+            dplyr::filter(is.finite(xv), is.finite(yv))
+        validate(need(nrow(df) > 0, paste0("No ", side, " wing history on this day (need ", norm_n(), " sessions of 5d/25d IVs).")))
+        n_lab <- suppressWarnings(as.integer(input$cand_n_labels)); if (!isTRUE(n_lab >= 0)) n_lab <- 20
+        # corners first, then the furthest from the middle
+        d_corner <- pmax(abs(df$xv - 50), abs(df$yv - 50))
+        df <- df %>% mutate(
+            label = if_else((xv >= 90 | xv <= 10) & (yv >= 90 | yv <= 10) |
+                            ticker %in% head(ticker[order(-d_corner)], n_lab), ticker, ""),
+            sz = 6 + 3 * pmax(log10(pmax(avgOptVolu20d, 1)) - 2, 0))
+        g <- c(10, 50, 90)
+        shp <- c(lapply(g, function(v) guide(v, v, 0, 1, yref = "paper", dash = if (v == 50) "dot" else "dash",
+                                             col = if (v == 50) "lightgray" else "gray")),
+                 lapply(g, function(v) guide(0, 1, v, v, xref = "paper", dash = if (v == 50) "dot" else "dash",
+                                             col = if (v == 50) "lightgray" else "gray")))
+        w <- if (side == "put") "put" else "call"
+        ann <- list(
+            corner_note(1, 1, paste0("<b>sell the ", w, " spread</b><br>rich body, cheap tail"), "right", "top", "seagreen"),
+            corner_note(0, 0, paste0("buy the ", w, " spread<br>(financed by a rich tail)"), "left", "bottom", "steelblue"),
+            corner_note(0, 1, "flat smile:<br>level trade only", "left", "top", "gray"),
+            corner_note(1, 0, "everything rich:<br>wide/naked or skip", "right", "bottom", "firebrick"))
+        plot_ly(df, x = ~xv, y = ~yv, type = "scatter", mode = "markers+text",
+                text = ~label, textposition = "top center", textfont = list(size = 11),
+                hovertext = ~sprintf(paste0("%s  (%s)<br>body 25d/ATM %.3f (pct %.0f)   tail 5d/25d %.3f (pct %.0f)<br>",
+                                            "iv30 %.1f   IV/RV %.2f (pct %.0f)   width %.1f<br>%s"),
+                                     ticker, class, body_raw, xv, tail_raw, 100 - yv,
+                                     exErnIv30d, exp(ivrvNow), ivrv_pct, mktWidthVol, flags),
+                customdata = ~ticker, source = "cand",
+                marker = list(size = ~sz, opacity = 0.85, color = ~ivrv_pct,
+                              colorscale = "Viridis", cmin = 0, cmax = 100, showscale = TRUE,
+                              colorbar = list(title = "IV/RV<br>pct"),
+                              line = list(width = 0.5, color = "gray30")),
+                hovertemplate = "%{hovertext}<extra></extra>") %>%
+            layout(xaxis = list(title = paste0("Body: 25d ", w, " IV / ATM, pct vs own ", norm_n(), "d  (rich strike to sell →)"),
+                                range = c(-5, 105), zeroline = FALSE, tickvals = c(0, 10, 50, 90, 100)),
+                   yaxis = list(title = paste0("Tail cheapness: 100 - pct of 5d/25d ", w, " IV  (cheap wing to buy ↑)"),
+                                range = c(-24, 124), zeroline = FALSE, tickvals = c(0, 10, 50, 90, 100)),
+                   shapes = shp, annotations = ann, font = list(size = 13),
+                   title = plot_title(paste0("Ideal ", w, " vertical? Body skew vs tail cheapness")))
+    })
+
     dash_core <- reactive({
         switch(as.character(input$dash_universe),
                "Single names" = dplyr::filter(ORATS_core, class == "Stock"),
@@ -1466,6 +1760,37 @@ server <- function(input, output, session) {
                          tibble::as_tibble(est))
     })
 
+    # Overnight share of variance over the same window: sum of squared
+    # close(t-1)->open(t) log returns over that plus the squared open->close
+    # ones. It is what separates the two estimator groups - close-to-close and
+    # Yang-Zhang see the gap, Parkinson / Garman-Klass / Rogers-Satchell only
+    # the session - so high share = CC and YZ sit above the range three.
+    # Uncentred (no mean taken out), as daily means are noise at these n;
+    # 0..1 by construction. Opens are split-adjusted with the close (same k).
+    overnight_share <- reactive({
+        x <- ticker_ohlc()
+        if (is.null(x) || nrow(x) < 30) return(NULL)
+        n <- rv_n()
+        op <- as.numeric(x[, "Open"]); cl <- as.numeric(x[, "Close"])
+        on <- log(op / dplyr::lag(cl)); id <- log(cl / op)
+        on[!is.finite(on)] <- NA; id[!is.finite(id)] <- NA
+        s_on <- zoo::rollsumr(on^2, n, fill = NA, na.rm = FALSE)
+        s_id <- zoo::rollsumr(id^2, n, fill = NA, na.rm = FALSE)
+        # The OTHER reason the groups split: trending sessions. Rogers-Satchell
+        # scores a day that opens at its high and closes at its low as ZERO,
+        # and Parkinson credits ~1/3 of its squared move, so a run of trend
+        # days pulls the range three below CC with no gap at all (SPY in the
+        # Nov-2026 selloff: overnight share 0.22, CC 23 vs RS 13). Ratio of
+        # open->close variance to RS variance over the window: ~1 for a random
+        # walk, > 1 trending sessions, < 1 intraday mean reversion.
+        hi <- as.numeric(x[, "High"]); lo <- as.numeric(x[, "Low"])
+        rs <- log(hi / cl) * log(hi / op) + log(lo / cl) * log(lo / op)
+        rs[!is.finite(rs)] <- NA
+        s_rs <- zoo::rollsumr(rs, n, fill = NA, na.rm = FALSE)
+        tibble(tradeDate = as.Date(zoo::index(x)), share = s_on / (s_on + s_id),
+               trend = if_else(s_rs > 0, s_id / s_rs, NA_real_))
+    })
+
     # ---- Pairs tab: debounced inputs + memoized correlation matrix ----
     # the all-tickers return-correlation matrix is expensive and does not
     # depend on any input -> computed lazily once per session, then cached
@@ -1502,8 +1827,9 @@ server <- function(input, output, session) {
     })
     roll_cache <- new.env(parent = emptyenv())
     dash_rolling <- reactive({
-        n <- norm_n()
-        tk <- unique(dash_screen(as.numeric(input$scr_n_tickers))$ticker)
+        roll_for(unique(dash_screen(as.numeric(input$scr_n_tickers))$ticker), norm_n())
+    })
+    roll_for <- function(tk, n) {
         keys <- paste(n, tk)
         todo <- tk[!vapply(keys, exists, logical(1), envir = roll_cache, inherits = FALSE)]
         if (length(todo)) {
@@ -1512,7 +1838,7 @@ server <- function(input, output, session) {
         }
         dplyr::bind_rows(mget(keys[vapply(keys, exists, logical(1), envir = roll_cache, inherits = FALSE)],
                               envir = roll_cache))
-    })
+    }
     dash_rolling_calc <- function(core, n) {
         core %>% group_by(ticker) %>% arrange(tradeDate) %>%
             mutate(
@@ -1551,10 +1877,51 @@ server <- function(input, output, session) {
                 skewPct  = tryCatch(TTR::runPercentRank(roll_safe(skew_rr), n) * 100,
                                     error = function(e) NA_real_),
                 termPct  = tryCatch(TTR::runPercentRank(roll_safe(log(na_if(exErnIv30d, 0) / na_if(exErnIv90d, 0))), n) * 100,
-                                    error = function(e) NA_real_)
+                                    error = function(e) NA_real_),
+                # ---- extra own-history percentiles for the Candidates heatmap ----
+                # Every column of the heatmap is a percentile against the
+                # name's own last n sessions, so one 0-100 scale fits them all.
+                # IV/RV against the 1y realized: the calm-patch check - a name
+                # rich only against a quiet last 20 days drops here.
+                hm_ivrv252 = heat_pr(log(na_if(exErnIv30d, 0) / na_if(clsHvXern252d, 0)), n),
+                # front straddle vs ORATS' forecast straddle, same expiry, so
+                # the ratio is unitless across rolls
+                hm_strarich = heat_pr(log(na_if(straPxM1, 0) / na_if(fcstStraPxM1, 0)), n),
+                hm_vov     = heat_pr(na_if(volOfVol, 0), n),
+                hm_rv20    = heat_pr(na_if(clsHvXern20d, 0), n),
+                # intraday family on both legs, as rv5_20 in the screen
+                hm_rv5_20  = heat_pr(log(na_if(orHvXern5d, 0) / na_if(orHvXern20d, 0)), n),
+                # changes: today's 5-session change ranked against the name's
+                # own history of 5-session changes, so 50 = an ordinary week
+                # for THIS name. Rows, not calendar days: a dropped ORATS
+                # session stretches one window to 6 days.
+                hm_d5_ivrv = { x <- roll_safe(ivrv_log); heat_pr(x - dplyr::lag(x, 5), n) },
+                hm_d5_iv   = { x <- roll_safe(log(na_if(exErnIv30d, 0))); heat_pr(x - dplyr::lag(x, 5), n) },
+                hm_d5_skew = { x <- roll_safe(skew_rr); heat_pr(x - dplyr::lag(x, 5), n) },
+                # ---- smile shape for the Verticals map, one wing at a time ----
+                # body = the 25d strike's IV over ATM (how rich the strike a
+                # credit spread sells is); tail = 5d over 25d (how dear the
+                # protection it buys is). ORATS labels by CALL delta: dlt75 /
+                # dlt95 are the 25d / 5d PUT, dlt25 / dlt5 the 25d / 5d call.
+                vt_put_body_raw  = na_if(exErnDlt75Iv30d, 0) / na_if(exErnIv30d, 0),
+                vt_put_tail_raw  = na_if(exErnDlt95Iv30d, 0) / na_if(exErnDlt75Iv30d, 0),
+                vt_call_body_raw = na_if(exErnDlt25Iv30d, 0) / na_if(exErnIv30d, 0),
+                vt_call_tail_raw = na_if(exErnDlt5Iv30d, 0) / na_if(exErnDlt25Iv30d, 0),
+                vt_put_body  = heat_pr(log(vt_put_body_raw), n),
+                vt_put_tail  = heat_pr(log(vt_put_tail_raw), n),
+                vt_call_body = heat_pr(log(vt_call_body_raw), n),
+                vt_call_tail = heat_pr(log(vt_call_tail_raw), n)
             ) %>% ungroup() %>%
             dplyr::select(ticker, tradeDate, ivrv_z, ivrv_pct, iv_pct, iv_z, iv_ivvol_z, iv_ivvol_pct,
-                          starts_with("ff_"), starts_with("back_pct_"), skew_rr, skewPct, termPct)
+                          starts_with("ff_"), starts_with("back_pct_"), skew_rr, skewPct, termPct,
+                          starts_with("hm_"), starts_with("vt_"))
+    }
+    # runPercentRank, 0-100, that tolerates what TTR rejects (interior NAs, a
+    # series shorter than n, all-NA): those give an NA column, not an error
+    heat_pr <- function(x, n) {
+        x <- roll_safe(x)
+        if (sum(!is.na(x)) <= n) return(rep(NA_real_, length(x)))
+        tryCatch(TTR::runPercentRank(x, n) * 100, error = function(e) rep(NA_real_, length(x)))
     }
     # the day's screen (liquidity/width gated, vrp-scored) joined to its rolling stats
     dash_day <- reactive({
@@ -1797,6 +2164,10 @@ server <- function(input, output, session) {
                   "Garman-Klass"    = "#eda100",
                   "Rogers-Satchell" = "#e87ba4",
                   "Yang-Zhang"      = "#008300")
+        # short names for the in-plot legend (and the hover)
+        short <- c("IV" = "IV", "Close-to-close" = "CC", "Parkinson" = "PK",
+                   "Garman-Klass" = "GK", "Rogers-Satchell" = "RS", "Yang-Zhang" = "YZ")
+        cols <- setNames(cols, short[names(cols)])
 
         # full_join, not left_join: the OHLC comes from the settled dailies and
         # has no provisional delayed row, so a left join onto its dates cut the
@@ -1804,21 +2175,52 @@ server <- function(input, output, session) {
         # before IV; there is no intraday open/high/low to extend them with.
         long <- est %>% full_join(iv, by = "tradeDate") %>% arrange(tradeDate) %>% t_win %>%
             pivot_longer(-tradeDate, names_to = "series", values_to = "vol") %>%
-            mutate(series = factor(series, levels = names(cols)))
+            mutate(series = factor(short[series], levels = names(cols)))
 
-        plot_ly(long, x = ~tradeDate, y = ~vol, color = ~series, colors = cols,
+        p_est <- plot_ly(long, x = ~tradeDate, y = ~vol, color = ~series, colors = cols,
                 type = "scatter", mode = "lines", line = list(width = 2),
-                hovertemplate = "%{y:.2f}<extra>%{fullData.name}</extra>") %>%
+                hovertemplate = "%{y:.2f}<extra>%{fullData.name}</extra>")
+        # the strip under it: how much of the variance arrives overnight,
+        # i.e. why CC / YZ do or do not separate from the range three
+        sh <- overnight_share()
+        sh <- if (is.null(sh)) tibble(tradeDate = as.Date(character()), share = numeric())
+              else sh %>% dplyr::filter(tradeDate %in% long$tradeDate)
+        if (!"trend" %in% names(sh)) sh$trend <- numeric()
+        # the two reasons CC / YZ sit above Parkinson / GK / RS: variance that
+        # arrives overnight (gaps), and sessions that trend open-to-close.
+        # Dotted guides at 50% overnight and trend ratio 1 (random walk). They
+        # go on each panel: subplot() drops shapes added after it, and remaps
+        # a panel's own yref "y" onto its axis. Raw values on the log axis.
+        gl <- function(y) list(type = "line", x0 = 0, x1 = 1, xref = "paper", yref = "y",
+                               y0 = y, y1 = y, line = list(dash = "dot", color = "gray"))
+        p_sh <- plot_ly(sh, x = ~tradeDate, y = ~share, type = "scatter", mode = "lines",
+                        name = "Overnight share", showlegend = FALSE,
+                        line = list(width = 2, color = "#555555"),
+                        fill = "tozeroy", fillcolor = "rgba(85,85,85,0.15)",
+                        hovertemplate = "%{y:.0%}<extra>overnight share</extra>") %>%
+            layout(yaxis = list(title = "Overnight<br>share", range = c(0, 1), tickformat = ".0%",
+                                dtick = 0.5), shapes = list(gl(0.5)))
+        p_tr <- plot_ly(sh, x = ~tradeDate, y = ~trend, type = "scatter", mode = "lines",
+                        name = "Trend ratio", showlegend = FALSE,
+                        line = list(width = 2, color = "#8a5a00"),
+                        hovertemplate = "%{y:.2f}<extra>open-close var / RS var</extra>") %>%
+            layout(yaxis = list(title = "Trend<br>(oc/RS)", type = "log",
+                                tickvals = c(0.5, 1, 2, 4), ticktext = c("0.5", "1", "2", "4")),
+                   shapes = list(gl(1)))
+        subplot(p_est, p_sh, p_tr, nrows = 3, heights = c(0.62, 0.19, 0.19), shareX = TRUE, titleY = TRUE) %>%
             layout(
                 xaxis = list(title = ""),
                 # name the window: plot 2 next door uses a different one at
                 # the 60d and 90d settings, and the two are easily confused
                 yaxis = list(title = paste0("Annualised vol (%) - ", rv_n(), "d")),
                 hovermode = "x unified",
-                legend = list(orientation = "h", x = 0.5, xanchor = "center",
-                              y = -0.15),
+                # inside the top panel (which spans the top 62% of the
+                # height), top-left, one row
+                legend = list(orientation = "h", x = 0.01, xanchor = "left",
+                              y = 0.995, yanchor = "top",
+                              bgcolor = "rgba(255,255,255,0.75)", font = list(size = 13)),
                 font = list(size = 16),
-                title = plot_title("IV vs realized vol, five estimators")
+                title = plot_title("IV vs realized vol, five estimators; why they split (overnight share, trend ratio)")
             )
     })
 
@@ -2410,7 +2812,78 @@ server <- function(input, output, session) {
                        tn, lst$rr, lst$fly, lst$pwing, skew_ema_n)),
                    margin = list(t = 80))
     })
-    
+
+    # The Dashboard's vertical-map coordinates through time, for this name.
+    # SAME definitions as the vt_* columns in dash_rolling_calc (keep the two
+    # in step): 30d ex-earnings regardless of the vol-window selector, ranked
+    # with heat_pr over norm_n() sessions (the Dashboard's lookback), no EMA,
+    # computed on the full history before t_win - so the last point is the
+    # dot on the map. body = 25d IV / ATM; tail cheapness = 100 - pct of
+    # 5d / 25d. ORATS labels by CALL delta: dlt75/dlt95 = 25d/5d put.
+    output$ticker_plot_vert <- renderPlotly({
+        n <- norm_n()
+        df <- ticker_df() %>% mutate(
+            put_body_raw  = exErnDlt75Iv30d / exErnIv30d,
+            put_tail_raw  = exErnDlt95Iv30d / exErnDlt75Iv30d,
+            call_body_raw = exErnDlt25Iv30d / exErnIv30d,
+            call_tail_raw = exErnDlt5Iv30d  / exErnDlt25Iv30d,
+            put_body  = heat_pr(log(put_body_raw), n),
+            put_tail  = 100 - heat_pr(log(put_tail_raw), n),
+            call_body = heat_pr(log(call_body_raw), n),
+            call_tail = 100 - heat_pr(log(call_tail_raw), n),
+            # drawn inverted (25d/5d) so the raw panel reads the same way as
+            # the cheapness pct above it: up = cheap protection
+            put_tail_inv  = 1 / put_tail_raw,
+            call_tail_inv = 1 / call_tail_raw) %>%
+            # display smoothing, as the skew plot above: EMA applied AFTER
+            # ranking, on the full history. The unsmoothed values are kept for
+            # the title, since those are the dot on the Dashboard map.
+            mutate(dplyr::across(c(put_body, put_tail, call_body, call_tail), ema_safe,
+                                 .names = "{.col}_ema"))
+        # the provisional delayed row has no wings: end on the last real smile
+        ok <- which(is.finite(df$put_body_raw))
+        validate(need(length(ok) > 0, "No 30d wing IVs for this ticker."))
+        df <- df[seq_len(max(ok)), ] %>% t_win()
+        validate(need(any(is.finite(df$put_body)),
+                      paste0("Fewer than ", n, " sessions of 30d wings: no percentiles yet.")))
+        # list(legend name, colour, dash, raw column, raw label); up = rich
+        # body / cheap tail in BOTH panels
+        sty <- list(put_body  = list("put body",            "#d62728", "solid", "put_body_raw",  "put 25d/ATM"),
+                    put_tail  = list("put tail cheapness",  "#d62728", "dot",   "put_tail_inv",  "put 25d/5d"),
+                    call_body = list("call body",           "#1f77b4", "solid", "call_body_raw", "call 25d/ATM"),
+                    call_tail = list("call tail cheapness", "#1f77b4", "dot",   "call_tail_inv", "call 25d/5d"))
+        g <- function(y, dash) list(type = "line", x0 = 0, x1 = 1, xref = "paper", yref = "y",
+                                    y0 = y, y1 = y, line = list(dash = dash, color = "gray", width = 1))
+        p1 <- plot_ly(df, x = ~tradeDate); p2 <- plot_ly(df, x = ~tradeDate)
+        for (k in names(sty)) {
+            st <- sty[[k]]
+            p1 <- p1 %>% add_lines(y = df[[paste0(k, "_ema")]], name = st[[1]], legendgroup = k,
+                                   line = list(color = st[[2]], dash = st[[3]], width = 2),
+                                   hovertemplate = paste0("%{y:.0f}<extra>", st[[1]], "</extra>"))
+            p2 <- p2 %>% add_lines(y = df[[st[[4]]]], name = st[[1]], legendgroup = k,
+                                   showlegend = FALSE,
+                                   line = list(color = st[[2]], dash = st[[3]], width = 1.5),
+                                   hovertemplate = paste0("%{y:.3f}<extra>", st[[5]], "</extra>"))
+        }
+        # 10 / 90 are the map's corner guides; top-right there = sell the spread
+        p1 <- p1 %>% layout(yaxis = list(title = sprintf("pct, %dd rank<br>%dd EMA", n, skew_ema_n), range = c(0, 100),
+                                         tickvals = c(0, 10, 50, 90, 100)),
+                            shapes = list(g(10, "dash"), g(50, "dot"), g(90, "dash")))
+        p2 <- p2 %>% layout(yaxis = list(title = "raw: body 25d/ATM<br>tail 25d/5d"),
+                            shapes = list(g(1, "dot")))
+        lst <- df %>% dplyr::filter(is.finite(put_body_raw)) %>% tail(1)
+        subplot(p1, p2, nrows = 2, shareX = TRUE, titleY = TRUE, heights = c(0.6, 0.4),
+                margin = 0.04) %>%
+            layout(font = list(size = 14), hovermode = "x unified",
+                   legend = list(orientation = "h", x = 0.01, xanchor = "left", y = 0.995,
+                                 yanchor = "top", bgcolor = "rgba(255,255,255,0.75)",
+                                 font = list(size = 12)),
+                   title = plot_title(sprintf(
+                       "Vertical-map coordinates (30d, %dd rank, lines %dd EMA) | map on %s: put body %.0f, tail cheap %.0f | call body %.0f, tail cheap %.0f",
+                       n, skew_ema_n, format(lst$tradeDate), lst$put_body, lst$put_tail, lst$call_body, lst$call_tail)),
+                   margin = list(t = 80))
+    })
+
     # ---- Chain tab ----
     # One fetch per ticker (debounced) or per Refresh click; every panel on
     # the tab reads the same cached frame.
@@ -2884,6 +3357,13 @@ server <- function(input, output, session) {
     vix_datex  <- function() list(title = "", range = vix_xrange())
 
     # --- today's reading of everything, which is the whole point of the tab
+    vix_last_date <- reactive(max(vix_d()$date))
+    output$vix_asof <- renderText({
+        d <- vix_last_date()
+        paste0("Where the complex sits: close of ", format(d, "%a %Y-%m-%d"),
+               if (d < Sys.Date()) "  (CBOE posts closes after the session)" else "")
+    })
+
     output$vix_tbl_monitor <- DT::renderDataTable({
         d <- vix_d(); last <- d %>% dplyr::slice_tail(n = 1)
         # VIX and VVIX moved into VIX_RATIOS, where they get a percentile and a
@@ -2964,11 +3444,13 @@ server <- function(input, output, session) {
             add_lines(x = xi, y = day(0.90), name = "a stressed day (VIX p90)",
                       line = list(color = "#94a3b8", width = 1.4, dash = "dash"),
                       hovertemplate = "%{y:.2f}<extra>stressed day</extra>") %>%
-            add_trace(x = xi, y = now, name = "today", type = "scatter",
+            add_trace(x = xi, y = now, name = paste("last close", format(vix_last_date(), "%m-%d")),
+                      type = "scatter",
                       mode = "lines+markers",
                       line = list(color = "#c2410c", width = 3),
                       marker = list(color = "#c2410c", size = 9),
-                      hovertemplate = "%{y:.2f}<extra>today</extra>") %>%
+                      hovertemplate = paste0("%{y:.2f}<extra>close ", format(vix_last_date(), "%m-%d"),
+                                             "</extra>")) %>%
             layout(xaxis = ax, yaxis = vix_axis(TRUE), hovermode = "x unified",
                    font = list(size = 14),
                    legend = list(orientation = "h", x = 0, xanchor = "left",
