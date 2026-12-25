@@ -436,12 +436,43 @@ if (initialize || !exists("vix_complex")) {
                  " (dropped ", vix_holiday_rows(vix_complex),
                  " CBOE holiday rows the rest of the complex does not have)"))
 }
+# the futures panel is optional: a failure here must not stop the app
+if (initialize || !exists("vix_futures") || is.null(vix_futures)) {
+    vix_futures <- tryCatch(update_vix_futures(paste0(options_dir, "vix_futures.pq")),
+                            error = function(e) { warning("VIX futures: ", conditionMessage(e)); NULL })
+}
 
 # The Dashboard filters on an exact tradeDate, so its date box has to default
 # to the last day in the data rather than the calendar date: on any weekend,
 # holiday, or morning before the file lands, Sys.Date() matches nothing and
 # every plot on the tab renders empty with no explanation.
 last_data_day <- max(as.Date(ORATS_core$tradeDate))
+
+# vrp_etf_v2 score HISTORY for the Ticker tab (2026-12-18). The score is a percentile rank
+# WITHIN the screener's own universe and day, so it cannot be recomputed here from this app's
+# universe (the Dashboard's own vrpScore moved by up to 0.23 against the screener on
+# 2026-12-17). It comes from vrp_etf_v2/pipeline/score_history.py, which calls the screener's
+# own score_universe() on every settled core file and checks its newest day reproduces the
+# live screen CSV exactly. If the cache is behind the newest core file, refresh it here
+# (incremental, a second or two); a failure only leaves the panel a day or more stale.
+VRP_HIST_FILE    <- "/home/marco/trading/Systems/Strategies/vrp_etf_v2/cache/score_history.parquet"
+VRP_HIST_BUILDER <- "/home/marco/trading/Systems/Strategies/vrp_etf_v2/pipeline/score_history.py"
+VRP_PY           <- "/home/marco/trading/.venv_orats/bin/python"
+load_vrp_hist <- function() {
+    newest_core <- max(as.Date(sub("orats_core_([0-9]{8})\\.csv\\.gz", "\\1",
+                                   list.files(core_dir, "orats_core_[0-9]{8}\\.csv\\.gz")), "%Y%m%d"))
+    have <- if (file.exists(VRP_HIST_FILE)) arrow::read_parquet(VRP_HIST_FILE) else NULL
+    if (is.null(have) || max(as.Date(have$tradeDate)) < newest_core) {
+        print("vrp_etf_v2 score history is behind the core files - refreshing")
+        rc <- tryCatch(system2(VRP_PY, VRP_HIST_BUILDER, stdout = TRUE, stderr = TRUE),
+                       error = function(e) { print(conditionMessage(e)); NULL })
+        if (!is.null(rc)) print(tail(rc, 3))
+        if (file.exists(VRP_HIST_FILE)) have <- arrow::read_parquet(VRP_HIST_FILE)
+    }
+    if (is.null(have)) return(NULL)
+    have %>% mutate(tradeDate = as.Date(tradeDate))
+}
+vrp_hist <- tryCatch(load_vrp_hist(), error = function(e) { print(conditionMessage(e)); NULL })
 
 # what the free-form screen scatter can plot against what
 screen_vars <- c("richScore", "vrpScore", "q_ivrv", "q_vov", "q_ffr", "ivrvNow", "fwdRatio", "move1mSig",
@@ -881,8 +912,10 @@ ui <- fillPage(
                                                column(6, plotlyOutput("ticker_plot_2", height = "620px")),
                                                column(6, plotlyOutput("ticker_plot_rv_est", height = "620px"))
                                            ),
+                                           plotlyOutput("ticker_plot_vrp2", height = "480px"),
                                            plotlyOutput("ticker_plot_regime"),
                                            plotlyOutput("ticker_plot_3"),
+                                           plotlyOutput("ticker_plot_smile", height = "480px"),
                                            plotlyOutput("ticker_plot_4"),
                                            plotlyOutput("ticker_plot_5"),
                                            plotlyOutput("ticker_plot_6"),
@@ -1020,6 +1053,9 @@ ui <- fillPage(
                                                             "2y" = 504, "3y" = 756),
                                                 selected = 252),
                                     checkboxInput("v_log", "Log scale on levels", TRUE),
+                                    actionButton("v_fut_refresh", "Refresh VIX futures"),
+                                    helpText("ORATS delayed feed, one API call per click",
+                                             "(and one when the tab first opens)."),
                                     hr(),
                                     h4("Fixed-strike vol"),
                                     selectInput("v_fs_dte", "Target DTE",
@@ -1052,8 +1088,9 @@ ui <- fillPage(
                                                    # since mid-session "today" is really the prior one
                                                    h4(textOutput("vix_asof", inline = TRUE)),
                                                    DT::dataTableOutput("vix_tbl_monitor")),
-                                            column(7, plotlyOutput("vix_plot_curve",
-                                                                   height = "520px"))
+                                            column(7,
+                                                   plotlyOutput("vix_plot_curve",    height = "520px"),
+                                                   plotlyOutput("vix_plot_futcurve", height = "520px"))
                                         ),
                                         br(),
                                         plotlyOutput("vix_plot_term",   height = "520px"),
@@ -2041,24 +2078,44 @@ server <- function(input, output, session) {
                 yaxis = list(title = "Volume")
             )
         
-        # Momentum
-        p_mom <- plot_ly(
-            df %>% mutate(
-                mom_m = (stkPxChng1m * 0.12) %>% EMA,
-                mom_w = (stkPxChng1wk * 0.52) %>% EMA,
-                mom_6m = (stkPxChng6m * 0.02) %>% EMA,
-            ) %>% t_win,
-            x = ~tradeDate,
-            hovertemplate = "Date: %{x}<br>Momentum: %{y:,}<extra></extra>"
-        ) %>%  
-            add_lines(y = ~mom_w, line = list(color = "darkgray")) %>%
-            add_lines(y = ~mom_m, line = list(color = "gray")) %>%
-            add_lines(y = ~mom_6m, line = list(color = "lightgray")) %>%
-            layout(
-                xaxis = list(title = ""),
-                yaxis = list(title = "Momentum",showlegend = FALSE)
-            )
-        
+        # TREND: signed Kaufman efficiency ratio, sum(r) / sum(|r|) of daily log returns on the
+        # split-adjusted price, over 63 (main) and 21 (fast) sessions (2026-12-18; replaced the three
+        # EMA'd 1w/1m/6m price changes). +1 = every day up, -1 = every day down, ~0 = choppy.
+        # DESCRIPTIVE, not a forecast: no trend measure predicted a name's own direction in our
+        # studies (etf_direction time-series: 54.2% up after an up call vs 54.3% after a down one).
+        # Why this one: in vrp_constellation §18-19 a CLEAN trend either way (high |ER63|, own 1y pct)
+        # came with a CHEAPER 1m VRP on ETFs (choppiest decile 0.154 vs cleanest 0.100, passed its
+        # pre-registered check, holds ex-2020); it did not improve vrp2's strangle picks (§21).
+        # SCALED BY sqrt(n) (2026-12-18): with no trend |ER_n| shrinks like 1/sqrt(n) (net move ~ sqrt(n),
+        # path ~ n), so raw ER63 and ER21 live on different scales: across the app universe (2.2M
+        # name-days) the top-10% edge of |ER| is 0.26 for ER63 but 0.45 for ER21. Times sqrt(n) both
+        # line up: top 10% starts at ~2.0 for each window, ETFs (1.98/2.03) and stocks (2.11/2.13)
+        # alike. So one band, +-2 = a top-10% trend on either line; a plain zigzag reads ~ +-1.
+        # Percentiles are |ER| within the name's own trailing 252 sessions, on the full history before t_win.
+        er_roll <- function(r, n) {
+            num <- data.table::frollsum(r, n); den <- data.table::frollsum(abs(r), n)
+            ifelse(is.finite(den) & den > 0, num / den, NA_real_)
+        }
+        d1 <- df %>% arrange(tradeDate) %>%
+            mutate(r = c(NA, diff(log(pxAdj))),
+                   r = ifelse(is.finite(r), r, 0),          # a missing print counts as a flat day
+                   er63 = er_roll(r, 63) * sqrt(63), er21 = er_roll(r, 21) * sqrt(21),
+                   er63_pct = runPercentRank(roll_safe(abs(er63)), 252) * 100,
+                   er21_pct = runPercentRank(roll_safe(abs(er21)), 252) * 100) %>%
+            t_win()
+        d1$hov <- ifelse(is.finite(d1$er63),
+                         sprintf("ER63 %+.1f (|ER| %.0fth pct 1y)<br>ER21 %+.1f (|ER| %.0fth pct 1y)<br>scaled by sqrt(n): +-2 = top-10%% trend",
+                                 d1$er63, d1$er63_pct, d1$er21, d1$er21_pct), "")
+        p_mom <- plot_ly(d1, x = ~tradeDate) %>%
+            add_lines(y = 2, line = list(color = "forestgreen", dash = "dot", width = 1), hoverinfo = "skip") %>%
+            add_lines(y = 0, line = list(color = "gray", width = 1), hoverinfo = "skip") %>%
+            add_lines(y = -2, line = list(color = "firebrick", dash = "dot", width = 1), hoverinfo = "skip") %>%
+            add_lines(y = ~er21, line = list(color = "lightslategray", width = 1), hoverinfo = "skip") %>%
+            add_lines(y = ~er63, line = list(color = "steelblue", width = 2.2),
+                      text = ~hov, hovertemplate = "%{text}<extra></extra>") %>%
+            layout(xaxis = list(title = ""),
+                   yaxis = list(title = "Trend ER x sqrt(n), 63 / 21", showlegend = FALSE))
+
         p1 <- subplot(
             p_price,
             p_vol,
@@ -2245,6 +2302,7 @@ server <- function(input, output, session) {
             q95 = ~quantile(.x, 0.95, na.rm = TRUE),
             q25  = ~quantile(.x, 0.25, na.rm = TRUE),
             q75  = ~quantile(.x, 0.75, na.rm = TRUE),
+            med  = ~quantile(.x, 0.50, na.rm = TRUE),
             # last FINITE value within the last 5 rows, not last(): the
             # delayed snapshot appended as the newest row can carry 0 (-> NA)
             # for every exErnIv tenor (DBA 2026-12-08: all six 0, iv30d
@@ -2287,6 +2345,8 @@ server <- function(input, output, session) {
                         name = "IQR (25–75%)",
                         line = list(width = 0),
                         fillcolor = "rgba(0,0,255,0.3)") %>%
+            add_trace(y = ~med, name = "median", type = "scatter", mode = "lines",
+                      line = list(color = "#595959", dash = "dash", width = 1.2)) %>%
             add_trace(
                 y = ~current,
                 line=list(color='blue'),marker=list(color='blue'),
@@ -2317,6 +2377,8 @@ server <- function(input, output, session) {
                         name = "IQR (25–75%)",
                         line = list(width = 0),
                         fillcolor = "rgba(255,0,0,0.3)") %>%
+            add_trace(y = ~med, name = "median", type = "scatter", mode = "lines",
+                      line = list(color = "#595959", dash = "dash", width = 1.2)) %>%
             add_trace(
                 y = ~IV,
                 line=list(color='blue'),marker=list(color='blue'),
@@ -2346,17 +2408,17 @@ server <- function(input, output, session) {
                     yanchor = "top",
                     pad = list(l = 0, r = 0, t = 0, b = 0),  # <-- remove whitespace padding
                     buttons = list(
-                        # one entry per subplot trace (2 panels x 4): a shorter
+                        # one entry per subplot trace (2 panels x 5): a shorter
                         # list cycles and hid the wrong lines
                         list(
                             label = "Hide 5–95%",
                             method = "restyle",
-                            args = list("visible", list(FALSE, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, TRUE))
+                            args = list("visible", list(FALSE, TRUE, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE, TRUE, TRUE))
                         ),
                         list(
                             label = "Show All",
                             method = "restyle",
-                            args = list("visible", list(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE))
+                            args = list("visible", list(TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, TRUE))
                         )
                     )
                 )
@@ -2584,6 +2646,70 @@ server <- function(input, output, session) {
 
     })
     
+    output$ticker_plot_vrp2 <- renderPlotly({
+        # vrp_etf_v2 score and its three ranks over time, from the screener's own universe
+        # (see VRP_HIST_FILE at the top). The score is the mean of the three. SELL = the
+        # screener's SELL_CUT: 0.70 for ETFs since 2026-12-25 (0.80 before), 0.80 for stocks.
+        # A session where the name fails a screen filter (volume, IV range, confidence) has no
+        # row, so the lines BREAK there instead of carrying a score forward - it was not in the
+        # cross-section that day. Ranked within ETFs or within stocks, never pooled.
+        # Most gaps are MONTHLY-EXPIRY WEEKS: the screen's MIN_PREM gate reads straPxM1, the
+        # front-month straddle, which on a low-priced name collapses toward 0 as M1 expires
+        # (UNG 0.03 on 2026-07-17, IBIT 0.15 on 2026-10-16), so the live screener drops the
+        # name those days too. 14 of UNG's 127 sessions Jun-Dec 2026, 4 of IBIT's.
+        validate(need(!is.null(vrp_hist), "vrp_etf_v2 score history not available (see the R console)."))
+        tk <- t_ticker_deb()
+        h <- vrp_hist %>% dplyr::filter(ticker == tk)
+        validate(need(nrow(h) > 0,
+                      paste0(tk, " never passed the vrp_etf_v2 screen filters in the loaded history ",
+                             "(option volume >= 10k/day, IV 5-250, confidence >= 30, price > 5).")))
+        univ <- names(sort(table(h$univ), decreasing = TRUE))[1]
+        h <- h %>% dplyr::filter(univ == !!univ)
+        cut <- if (univ == "ETF") 0.70 else 0.80
+        # every session the app has for this name, so missing screen days become NA gaps
+        df <- ticker_df() %>% dplyr::select(tradeDate) %>% mutate(tradeDate = as.Date(tradeDate)) %>%
+            dplyr::full_join(h, by = "tradeDate") %>% arrange(tradeDate)
+        df <- df %>% dplyr::filter(tradeDate >= min(h$tradeDate)) %>% t_win()
+        validate(need(any(is.finite(df$score)), paste0(tk, ": no screen rows in this display window.")))
+
+        last <- df %>% dplyr::filter(is.finite(score)) %>% tail(1)
+        in_win <- df %>% dplyr::filter(is.finite(score))
+        stale <- as.numeric(max(as.Date(vrp_hist$tradeDate)) - last$tradeDate)
+        head <- sprintf(paste0("<b>score %.2f</b>%s  ·  IV/RV %.2f  ·  vol-of-vol %.2f  ·  backwardation %.2f",
+                               "  ·  %s among %d %ss on %s  ·  ≥ %.2f on %d of %d sessions shown"),
+                        last$score, if (last$score >= cut) " <b>SELL</b>" else "",
+                        last$q_ivrv, last$q_vov, last$q_ffr,
+                        if (stale > 0) "last ranked" else "ranked", last$n_univ, univ,
+                        format(last$tradeDate), cut, sum(in_win$score >= cut), nrow(in_win))
+        hov <- function(lab) paste0("%{x|%Y-%m-%d}<br>", lab, " %{y:.2f}<extra></extra>")
+        plot_ly(df, x = ~tradeDate) %>%
+            add_lines(y = ~q_ivrv, name = "IV/RV rank", connectgaps = FALSE, hovertemplate = hov("IV/RV rank"),
+                      line = list(color = "royalblue", width = 1.3)) %>%
+            add_lines(y = ~q_vov, name = "vol-of-vol rank", connectgaps = FALSE, hovertemplate = hov("vol-of-vol rank"),
+                      line = list(color = "darkorchid", width = 1.3)) %>%
+            add_lines(y = ~q_ffr, name = "backwardation rank (30/60)", connectgaps = FALSE,
+                      hovertemplate = hov("backwardation rank"),
+                      line = list(color = "darkorange", width = 1.3)) %>%
+            add_lines(y = ~score, name = "vrp2 score", connectgaps = FALSE, customdata = ~n_univ,
+                      hovertemplate = paste0("%{x|%Y-%m-%d}<br><b>score %{y:.2f}</b><br>ranked among %{customdata} ",
+                                             univ, "s<extra></extra>"),
+                      line = list(color = "black", width = 2.8)) %>%
+            layout(font = list(size = 16), margin = list(t = 110),
+                   title = plot_title(paste0("vrp_etf_v2 score and its three ranks (", univ,
+                                             " universe; SELL at ", sprintf("%.2f", cut), ")")),
+                   xaxis = list(title = ""),
+                   yaxis = list(title = "percentile rank within the day's universe", range = c(0, 1.02)),
+                   legend = list(orientation = "h", x = 0, y = -0.12),
+                   shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = cut, y1 = cut,
+                                      line = list(color = "firebrick", dash = "dash", width = 2))),
+                   annotations = list(
+                       list(text = head, x = 0.5, y = 1.0, xref = "paper", yref = "paper",
+                            xanchor = "center", yanchor = "bottom", showarrow = FALSE, font = list(size = 14)),
+                       list(text = sprintf("SELL %.2f", cut), x = 1, y = cut, xref = "paper", yref = "y",
+                            xanchor = "right", yanchor = "bottom", showarrow = FALSE,
+                            font = list(color = "firebrick", size = 13))))
+    })
+
     output$ticker_plot_5 <- renderPlotly({
         # One panel per ratio: the ratio itself with its ROLLING 252d 25/50/75% quantiles
         # drawn on it (2026-11-09; this used to be the raw ratio over a separate percentile
@@ -2639,97 +2765,136 @@ server <- function(input, output, session) {
                    title = plot_title("IV/VVOL and IV/RV ratios, with rolling 252d 25/50/75% quantiles"))
     })
     
+    # ---- Ticker tab: 1y cones (vol by strike | skew by tenor, forward factor | forward vols) ----
+    # Shared by the two plots below. Distributions, so like the volatility cone
+    # they are pinned to a fixed 1y lookback and ignore Time Range.
+    cone_years <- 1
+    cone_z <- function(x) na_if(x, 0)     # ORATS prints 0 for a missing vol
+    # the provisional delayed row has no wings: "current" = last finite value
+    cone_tbl <- function(df, keys, labs) {
+        q <- function(x, p) if (any(is.finite(x))) quantile(x, p, na.rm = TRUE, names = FALSE) else NA_real_
+        last_fin <- function(x) { x <- x[is.finite(x)]; if (length(x)) x[length(x)] else NA_real_ }
+        pct_now <- function(x) { x <- x[is.finite(x)]; if (length(x)) mean(x <= x[length(x)]) * 100 else NA_real_ }
+        v <- lapply(keys, function(k) { x <- df[[k]]; x[is.finite(x)] })
+        tibble(x = factor(labs, levels = labs),
+               q05 = sapply(v, q, 0.05), q25 = sapply(v, q, 0.25), med = sapply(v, q, 0.50),
+               q75 = sapply(v, q, 0.75), q95 = sapply(v, q, 0.95),
+               current = sapply(v, last_fin), pct = sapply(v, pct_now))
+    }
+    cone_panel <- function(cone, rgb, col, ytitle, fmt = ".2f", hlines = list()) {
+        ok <- dplyr::filter(cone, is.finite(q05), is.finite(q95), is.finite(q25), is.finite(q75))
+        # room above and below, so a guide line never sits on the frame
+        yr <- c(cone$q05, cone$q95, cone$current, sapply(hlines, function(h) h$y0))
+        yr <- if (any(is.finite(unlist(yr)))) range(unlist(yr), na.rm = TRUE, finite = TRUE) else c(NA, NA)
+        plot_ly(cone, x = ~x) %>%
+            add_ribbons(data = ok, ymin = ~q05, ymax = ~q95, name = "5-95%",
+                        line = list(width = 0), fillcolor = sprintf("rgba(%s,0.15)", rgb),
+                        visible = TRUE, hovertemplate = "%{x}: 5-95%<extra></extra>") %>%
+            add_ribbons(data = ok, ymin = ~q25, ymax = ~q75, name = "IQR (25-75%)",
+                        line = list(width = 0), fillcolor = sprintf("rgba(%s,0.3)", rgb),
+                        hovertemplate = "%{x}: IQR<extra></extra>") %>%
+            add_trace(y = ~med, name = "median", type = "scatter", mode = "lines",
+                      line = list(color = "#595959", dash = "dash", width = 1.2),
+                      hovertemplate = paste0("%{x} median %{y:", fmt, "}<extra></extra>")) %>%
+            add_trace(y = ~current, name = "current", type = "scatter", mode = "lines+markers",
+                      line = list(color = col), marker = list(color = col, size = 9),
+                      customdata = ~pct,
+                      hovertemplate = paste0("%{x} now %{y:", fmt, "}<br>%{customdata:.0f}th pct (1y)<extra></extra>")) %>%
+            # explicit order: a category missing from the ribbons must not move to the end
+            layout(xaxis = list(title = "", categoryorder = "array", categoryarray = levels(cone$x)),
+                   yaxis = c(list(title = ytitle), if (all(is.finite(yr))) list(range = yr + c(-1, 1) * 0.06 * diff(yr))),
+                   shapes = hlines)   # here: subplot() drops shapes added after it
+    }
+    cone_pair <- function(p1, p2, title) {
+        vis <- function(mm) list(mm, TRUE, TRUE, TRUE, mm, TRUE, TRUE, TRUE)
+        subplot(p1, p2, titleX = TRUE, titleY = TRUE, margin = 0.06) %>%
+            layout(font = list(size = 16), showlegend = FALSE, title = plot_title(title),
+                   updatemenus = list(list(
+                       type = "buttons", direction = "right",
+                       x = 0.5, xanchor = "center", y = 1.12, yanchor = "top",
+                       pad = list(l = 0, r = 0, t = 0, b = 0),
+                       buttons = list(
+                           list(label = "Hide 5-95%", method = "restyle", args = list("visible", vis(FALSE))),
+                           list(label = "Show All",     method = "restyle", args = list("visible", vis(TRUE)))))))
+    }
+    cone_hline <- function(y, col = "red", dash = "dash")
+        list(type = "line", xref = "paper", x0 = 0, x1 = 1, yref = "y", y0 = y, y1 = y,
+             line = list(color = col, dash = dash, width = 1))
+
+    output$ticker_plot_smile <- renderPlotly({
+        # Left (2026-12-25) - IV by strike at the selected Volatility Window, ex-earnings.
+        # The points are fixed DELTAS, not fixed strikes: over a year the spot moves, so a
+        # fixed strike would compare a wing with an ATM. The strike printed under each
+        # label is today's, from the delta with no carry or dividends (approximate).
+        # ORATS labels by CALL delta: dlt95/dlt75 = 5d/25d put.
+        # Right - 25d risk reversal / ATM per tenor, the same skew the skew plot below
+        # ranks (normalised by ATM so a vol spike does not read as rich skew).
+        # Positive = puts over calls. Moved here from the forward-factor plot 2026-12-25.
+        tn  <- c("10d", "30d", "60d", "90d", "6m", "1y")
+        sel <- sub("1yr", "1y", as.character(input$t_vol_window))
+        atm_col <- function(t) paste0("exErnIv", if (t == "1y") "1yr" else t)
+        df <- ticker_df() %>% dplyr::filter(tradeDate >= ticker_end() - cone_years * 365.25)
+        for (t in tn)
+            df[[paste0("rr_", t)]] <- (cone_z(df[[paste0("exErnDlt75Iv", t)]]) -
+                                       cone_z(df[[paste0("exErnDlt25Iv", t)]])) / cone_z(df[[atm_col(t)]])
+        sm_k <- c(paste0(c("exErnDlt95Iv", "exErnDlt75Iv"), sel), atm_col(sel),
+                  paste0(c("exErnDlt25Iv", "exErnDlt5Iv"), sel))
+        for (k in sm_k) df[[k]] <- cone_z(df[[k]])
+        # stop at the last session with all five points, so "current" is one real smile
+        full <- which(rowSums(is.finite(as.matrix(as.data.frame(df)[, sm_k]))) == 5)
+        sm <- if (length(full)) df[seq_len(max(full)), ] else df
+        S  <- sm$pxAtmIv[nrow(sm)]
+        Ty <- c("10d" = 10, "30d" = 30, "60d" = 60, "90d" = 90, "6m" = 182, "1y" = 365)[[sel]] / 365
+        lab <- c("5d put", "25d put", "ATM", "25d call", "5d call")
+        if (length(full)) {
+            sd <- as.numeric(as.data.frame(sm)[nrow(sm), sm_k]) / 100 * sqrt(Ty)
+            K  <- S * exp(-qnorm(c(.95, .75, .50, .25, .05)) * sd + sd^2 / 2)
+            K[3] <- S
+            lab <- paste0(lab, "<br>~", formatC(K, format = "f", big.mark = ",", digits = if (S >= 100) 0 else if (S >= 20) 1 else 2))
+        }
+        sm_cone <- cone_tbl(sm, sm_k, lab)
+        sk_cone <- cone_tbl(df, paste0("rr_", tn), tn)
+        validate(need(any(is.finite(sm_cone$current)) || any(is.finite(sk_cone$current)),
+                      "No ex-earnings smile or skew data for this ticker."))
+        cone_pair(cone_panel(sm_cone, "42,120,214", "#2a78d6", paste0(sel, " IV (%)"), ".1f"),
+                  cone_panel(sk_cone, "214,39,40", "#d62728", "25d RR / ATM (put - call)",
+                             hlines = list(cone_hline(0, "#666666", "dot"))),
+                  sprintf("%s vol by strike (%s) | 25d skew by tenor - 1y range, ex-earnings", sel,
+                          if (length(full)) format(sm$tradeDate[nrow(sm)], "%Y-%m-%d") else "-"))
+    })
+
     output$ticker_plot_6 <- renderPlotly({
-        # Two cones (2026-12-08; replaced the current-bar + FF_60_30 time
-        # series). Both are distributions, so like the volatility cone they are
-        # pinned to a fixed 1y lookback and ignore Time Range.
-        # Left - forward factor, FF = spot IV / forward IV - 1: positive = the
-        # front is rich to the forward (backwardation); the +/-0.2 lines are the
-        # usual trade thresholds. ORATS prints 0 for a missing forward vol (8%).
-        # Right - 25d risk reversal / ATM per tenor, ex-earnings, the same skew
-        # the skew plot below ranks (normalised by ATM so a vol spike does not
-        # read as rich skew). ORATS labels by CALL delta: dlt75 = 25d put,
-        # dlt25 = 25d call. Positive = puts over calls.
-        cone_years <- 1
+        # Left - forward factor, FF = spot IV / forward IV - 1: positive = the front is rich
+        # to the forward (backwardation); the +/-0.2 lines are the usual trade thresholds.
+        # Right (2026-12-25) - 25d butterfly / ATM per tenor: how much the two wings together
+        # cost over ATM. The skew panel above says which side is dear, this one says whether
+        # strangle strikes are dear against the straddle.
         ff_k   <- c("ff_60_30", "ff_90_30", "ff_90_60", "ff_180_90")
         ff_lab <- c("30d / fwd 30-60", "30d / fwd 30-90", "60d / fwd 60-90", "90d / fwd 90-180")
         tn     <- c("10d", "30d", "60d", "90d", "6m", "1y")
-        sk_k   <- paste0("rr_", tn)
-        z <- function(x) na_if(x, 0)
         df <- ticker_df() %>% mutate(
-            ff_60_30  = exErnIv30d / z(fexErn60_30) - 1,
-            ff_90_30  = exErnIv30d / z(fexErn90_30) - 1,
-            ff_90_60  = exErnIv60d / z(fexErn90_60) - 1,
-            ff_180_90 = exErnIv90d / z(fexErn180_90) - 1)
-        for (t in tn) {
-            atm <- df[[paste0("exErnIv", if (t == "1y") "1yr" else t)]]
-            df[[paste0("rr_", t)]] <- (z(df[[paste0("exErnDlt75Iv", t)]]) -
-                                       z(df[[paste0("exErnDlt25Iv", t)]])) / z(atm)
-        }
-        df <- df %>% mutate(across(all_of(c(ff_k, sk_k)), ~ if_else(is.finite(.x), .x, NA_real_))) %>%
+            across(c(fexErn60_30, fexErn90_30, fexErn90_60, fexErn180_90), cone_z),
+            ff_60_30  = exErnIv30d / fexErn60_30 - 1,
+            ff_90_30  = exErnIv30d / fexErn90_30 - 1,
+            ff_90_60  = exErnIv60d / fexErn90_60 - 1,
+            ff_180_90 = exErnIv90d / fexErn180_90 - 1) %>%
             dplyr::filter(tradeDate >= ticker_end() - cone_years * 365.25)
-
-        q <- function(x, p) if (any(is.finite(x))) quantile(x, p, na.rm = TRUE, names = FALSE) else NA_real_
-        # the provisional delayed row has no wings: "current" = last finite value
-        last_fin <- function(x) { x <- x[is.finite(x)]; if (length(x)) x[length(x)] else NA_real_ }
-        pct_now <- function(x) { v <- last_fin(x); x <- x[is.finite(x)]
-            if (is.finite(v) && length(x)) mean(x <= v) * 100 else NA_real_ }
-        cone_tbl <- function(keys, labs) tibble(
-            x = factor(labs, levels = labs),
-            q05 = sapply(keys, function(k) q(df[[k]], 0.05)),
-            q25 = sapply(keys, function(k) q(df[[k]], 0.25)),
-            med = sapply(keys, function(k) q(df[[k]], 0.50)),
-            q75 = sapply(keys, function(k) q(df[[k]], 0.75)),
-            q95 = sapply(keys, function(k) q(df[[k]], 0.95)),
-            current = sapply(keys, function(k) last_fin(df[[k]])),
-            pct = sapply(keys, function(k) pct_now(df[[k]])))
-        cone_panel <- function(cone, rgb, col, ytitle) {
-            ok <- dplyr::filter(cone, is.finite(q05), is.finite(q95), is.finite(q25), is.finite(q75))
-            plot_ly(cone, x = ~x) %>%
-                add_ribbons(data = ok, ymin = ~q05, ymax = ~q95, name = "5-95%",
-                            line = list(width = 0), fillcolor = sprintf("rgba(%s,0.15)", rgb),
-                            visible = TRUE, hovertemplate = "%{x}: 5-95%<extra></extra>") %>%
-                add_ribbons(data = ok, ymin = ~q25, ymax = ~q75, name = "IQR (25-75%)",
-                            line = list(width = 0), fillcolor = sprintf("rgba(%s,0.3)", rgb),
-                            hovertemplate = "%{x}: IQR<extra></extra>") %>%
-                add_trace(y = ~med, name = "median", type = "scatter", mode = "lines",
-                          line = list(color = "grey35", dash = "dash", width = 1.2),
-                          hovertemplate = "%{x} median %{y:.2f}<extra></extra>") %>%
-                add_trace(y = ~current, name = "current", type = "scatter", mode = "lines+markers",
-                          line = list(color = col), marker = list(color = col, size = 9),
-                          customdata = ~pct,
-                          hovertemplate = "%{x} now %{y:.2f}<br>%{customdata:.0f}th pct (1y)<extra></extra>") %>%
-                layout(xaxis = list(title = ""), yaxis = list(title = ytitle))
+        ff_cone <- cone_tbl(df, ff_k, ff_lab)
+        for (t in tn) {
+            atm <- cone_z(df[[paste0("exErnIv", if (t == "1y") "1yr" else t)]])
+            df[[paste0("fly_", t)]] <- ((cone_z(df[[paste0("exErnDlt75Iv", t)]]) +
+                                         cone_z(df[[paste0("exErnDlt25Iv", t)]])) / 2 - atm) / atm
         }
-        ff_cone <- cone_tbl(ff_k, ff_lab)
-        sk_cone <- cone_tbl(sk_k, tn)
-        validate(need(any(is.finite(ff_cone$current)) || any(is.finite(sk_cone$current)),
-                      "No forward-factor or skew data for this ticker."))
-        p1 <- cone_panel(ff_cone, "0,128,128", "teal", "Forward factor (spot IV / fwd IV - 1)")
-        p2 <- cone_panel(sk_cone, "214,39,40", "#d62728", "25d RR / ATM (put - call)")
-
-        # +/-0.2 FF thresholds on the left panel only (paper refs would span both)
-        hline <- function(y) list(type = "line", xref = "x", yref = "y",
-                                  x0 = -0.5, x1 = length(ff_lab) - 0.5, y0 = y, y1 = y,
-                                  line = list(color = "red", dash = "dash", width = 1))
-        zero2 <- list(type = "line", xref = "x2", yref = "y2",
-                      x0 = -0.5, x1 = length(tn) - 0.5, y0 = 0, y1 = 0,
-                      line = list(color = "gray40", dash = "dot", width = 1))
-        vis <- function(mm) list(mm, TRUE, TRUE, TRUE, mm, TRUE, TRUE, TRUE)
-        subplot(p1, p2, titleX = TRUE, titleY = TRUE, margin = 0.06) %>%
-            layout(
-                shapes = list(hline(0.2), hline(-0.2), zero2),
-                font = list(size = 16), showlegend = FALSE,
-                title = plot_title("Forward factors | 25d skew by tenor - cones, fixed 1y lookback, ignore Time Range"),
-                updatemenus = list(list(
-                    type = "buttons", direction = "right",
-                    x = 0.5, xanchor = "center", y = 1.12, yanchor = "top",
-                    pad = list(l = 0, r = 0, t = 0, b = 0),
-                    buttons = list(
-                        list(label = "Hide 5-95%", method = "restyle", args = list("visible", vis(FALSE))),
-                        list(label = "Show All",     method = "restyle", args = list("visible", vis(TRUE)))))))
+        fl_cone <- cone_tbl(df, paste0("fly_", tn), tn)
+        validate(need(any(is.finite(ff_cone$current)) || any(is.finite(fl_cone$current)),
+                      "No forward-factor or butterfly data for this ticker."))
+        cone_pair(cone_panel(ff_cone, "0,128,128", "teal", "Forward factor (spot IV / fwd IV - 1)",
+                             hlines = list(cone_hline(0.2), cone_hline(-0.2))),
+                  cone_panel(fl_cone, "148,103,189", "#7b4fa3", "25d fly / ATM",
+                             hlines = list(cone_hline(0, "#666666", "dot"))),
+                  "Forward factors | 25d butterfly by tenor - 1y range, ex-earnings")
     })
-    
+
     # 2026-12-08: ticker_plot_7 (VRP vs RV percentile scatter + cumulative
     # straddle PnL) removed. Both axes shared RV20 (within-ticker rho -0.80, a
     # construction artefact) and neither predicted the next month (rho +0.08 /
@@ -3440,6 +3605,66 @@ server <- function(input, output, session) {
     # spread as a shaded envelope (which is what it honestly is), and let the
     # only lines be curves actually observed on a single session - today, and
     # the days whose VIX sat at the 10th / 50th / 90th percentile of the window.
+    #
+    # "Today" is the current quote, re-read every 5 minutes while the tab is
+    # open; it falls back to the last close, and says so, if the quotes fail.
+    vix_now <- reactive({
+        invalidateLater(5 * 60 * 1000)
+        fetch_vix_now()
+    })
+    # a set of quotes as one drawable reading: values, legend name, hover tags
+    vix_quote_reading <- function(q) {
+        nm <- paste("now", format(min(q$time), "%m-%d %H:%M ET"))
+        # VIX also ticks overnight, when the other tenors may still show the
+        # previous session: the legend carries the OLDEST quote time, the
+        # hover each point's own
+        if (as.numeric(difftime(max(q$time), min(q$time), units = "mins")) > 30)
+            nm <- paste(nm, "(oldest; times differ)")
+        list(value = q$value, name = nm, tag = format(q$time, "%m-%d %H:%M ET"))
+    }
+    vix_close_reading <- function() {
+        dd <- format(vix_last_date(), "%m-%d")
+        list(value = as.numeric(vix_d() %>% dplyr::slice_tail(n = 1) %>%
+                                    dplyr::select(dplyr::all_of(VIX_TERM))),
+             name = paste("last close", dd, "(no live quote)"),
+             tag = rep(paste("close", dd), length(VIX_TERM)))
+    }
+    vix_today_et <- function() as.Date(format(Sys.time(), tz = "America/New_York"))
+
+    # The futures, led by spot VIX read at the same moment. Refreshed by the
+    # button only, since each read is an ORATS call.
+    vix_fut_cur <- reactive({
+        input$v_fut_refresh
+        if (is.null(vix_futures)) return(NULL)
+        f <- if (is.na(ORATS_TOKEN)) NULL else fetch_vix_fut_now(ORATS_TOKEN, unique(vix_futures$expiry))
+        s <- if (is.null(f)) NULL else fetch_vix_now("VIX")
+        if (!is.null(s)) {
+            out  <- vix_quote_reading(dplyr::bind_rows(s, f))
+            asof <- vix_today_et()
+        } else {
+            last <- dplyr::slice_tail(vix_fut_hist(), n = 1)
+            dd   <- format(last$date, "%m-%d")
+            out  <- list(value = as.numeric(last[-1]),
+                         name = paste("last settlement", dd, "(no live quote)"),
+                         tag = rep(paste("settled", dd), VX_N + 1))
+            asof <- last$date
+        }
+        ex <- sort(unique(vix_futures$expiry))
+        out$expiry <- utils::head(ex[ex > asof], VX_N)
+        out
+    })
+    # date, spot VIX, M1..M8, on days carrying the whole curve
+    vix_fut_hist <- reactive({
+        vix_futures_wide(vix_futures) %>%
+            dplyr::inner_join(vix_d() %>% dplyr::select(date, VIX), by = "date") %>%
+            dplyr::select(date, VIX, dplyr::all_of(paste0("M", seq_len(VX_N)))) %>%
+            tidyr::drop_na()
+    })
+    # One colour per instrument. The two curves are deliberately not overlaid:
+    # VIX3M averages today..day 93, M3 is the 30-day VIX expected at its expiry,
+    # so the gap between them at one date mostly restates the slope.
+    IDX_COL <- "#c2410c"; FUT_COL <- "#0369a1"
+
     output$vix_plot_curve <- renderPlotly({
         d <- vix_win() %>% dplyr::select(date, dplyr::all_of(VIX_TERM)) %>%
             tidyr::drop_na()
@@ -3449,8 +3674,8 @@ server <- function(input, output, session) {
         # the curve as it stood on the day whose VIX sat at that percentile
         day <- function(p) as.numeric(m[which.min(abs(d$VIX -
                                quantile(d$VIX, p, na.rm = TRUE))), ])
-        now <- as.numeric(vix_d() %>% dplyr::slice_tail(n = 1) %>%
-                              dplyr::select(dplyr::all_of(VIX_TERM)))
+        q   <- vix_now()
+        cur <- if (is.null(q)) vix_close_reading() else vix_quote_reading(q)
 
         # x is the tenor's POSITION, not its name. A character x makes plotly
         # sort the categories alphabetically - VIX, VIX1D, VIX1Y, VIX3M, VIX6M,
@@ -3480,19 +3705,66 @@ server <- function(input, output, session) {
             add_lines(x = xi, y = day(0.90), name = "a stressed day (VIX p90)",
                       line = list(color = "#94a3b8", width = 1.4, dash = "dash"),
                       hovertemplate = "%{y:.2f}<extra>stressed day</extra>") %>%
-            add_trace(x = xi, y = now, name = paste("last close", format(vix_last_date(), "%m-%d")),
+            add_trace(x = xi, y = cur$value, name = cur$name, text = cur$tag,
                       type = "scatter",
                       mode = "lines+markers",
-                      line = list(color = "#c2410c", width = 3),
-                      marker = list(color = "#c2410c", size = 9),
-                      hovertemplate = paste0("%{y:.2f}<extra>close ", format(vix_last_date(), "%m-%d"),
-                                             "</extra>")) %>%
+                      line = list(color = IDX_COL, width = 3),
+                      marker = list(color = IDX_COL, size = 9),
+                      hovertemplate = "%{y:.2f}<extra>%{text}</extra>") %>%
             layout(xaxis = ax, yaxis = vix_axis(TRUE), hovermode = "x unified",
                    font = list(size = 14),
                    legend = list(orientation = "h", x = 0, xanchor = "left",
                                  y = -0.12),
                    title = plot_title(paste0("VIX curve in context  (",
                                              nrow(d), " days with the full curve)"))) %>%
+            config(responsive = TRUE, displaylogo = FALSE)
+    })
+
+    # --- the futures curve in the context of its own history: same reading as
+    # the plot above, on what can actually be traded. Spot VIX leads so the
+    # basis is visible.
+    output$vix_plot_futcurve <- renderPlotly({
+        validate(need(!is.null(vix_futures), "no VIX futures settlements (CBOE unreachable and no cache)"))
+        ks  <- c("VIX", paste0("M", seq_len(VX_N)))
+        d <- vix_fut_hist() %>% dplyr::filter(date >= vix_start())
+        validate(need(nrow(d) > 20, "not enough days carry the whole futures curve"))
+        m <- as.matrix(d[ks])
+        band <- function(p) as.numeric(apply(m, 2, quantile, probs = p))
+        day  <- function(p) as.numeric(m[which.min(abs(d$VIX - quantile(d$VIX, p))), ])
+
+        cur <- vix_fut_cur()
+        xi <- seq_along(ks)
+        ax <- list(title = "", tickmode = "array", tickvals = xi,
+                   ticktext = c("VIX spot", paste0(ks[-1], "<br>", format(cur$expiry, "%b %d"))),
+                   range = c(0.85, length(xi) + 0.15))
+
+        plot_ly() %>%
+            add_lines(x = xi, y = band(0.05), name = "5-95 pctile (per tenor)",
+                      legendgroup = "band", line = list(color = "transparent"),
+                      hoverinfo = "skip", showlegend = FALSE) %>%
+            add_lines(x = xi, y = band(0.95), name = "5-95 pctile (per tenor)",
+                      legendgroup = "band", line = list(color = "transparent"),
+                      fill = "tonexty", fillcolor = "rgba(148,163,184,0.28)",
+                      hoverinfo = "skip") %>%
+            add_lines(x = xi, y = day(0.10), name = "a calm day (VIX p10)",
+                      line = list(color = "#94a3b8", width = 1.4, dash = "dot"),
+                      hovertemplate = "%{y:.2f}<extra>calm day</extra>") %>%
+            add_lines(x = xi, y = day(0.50), name = "a median day (VIX p50)",
+                      line = list(color = "#475569", width = 1.8),
+                      hovertemplate = "%{y:.2f}<extra>median day</extra>") %>%
+            add_lines(x = xi, y = day(0.90), name = "a stressed day (VIX p90)",
+                      line = list(color = "#94a3b8", width = 1.4, dash = "dash"),
+                      hovertemplate = "%{y:.2f}<extra>stressed day</extra>") %>%
+            add_trace(x = xi, y = cur$value, name = cur$name, text = cur$tag,
+                      type = "scatter", mode = "lines+markers",
+                      line = list(color = FUT_COL, width = 3),
+                      marker = list(color = FUT_COL, size = 9),
+                      hovertemplate = "%{y:.2f}<extra>%{text}</extra>") %>%
+            layout(xaxis = ax, yaxis = vix_axis(TRUE), hovermode = "x unified",
+                   font = list(size = 14), margin = VIX_MARGIN,
+                   legend = list(orientation = "h", x = 0, xanchor = "left", y = -0.14),
+                   title = plot_title(paste0("VIX futures curve in context  (", nrow(d),
+                                             " days, monthly contracts)"))) %>%
             config(responsive = TRUE, displaylogo = FALSE)
     })
 
