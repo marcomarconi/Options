@@ -10,12 +10,9 @@
 # (DATE, OPEN, HIGH, LOW, CLOSE); VVIX and SKEW are (DATE, <NAME>). Both are
 # normalised to date/series/close here so the wide table downstream is uniform.
 #
-# NOT included, deliberately: the VIX futures basis. Sinclair watches the front
-# future against spot VIX, and Barchart/Futures/VIX is the only local source -
-# but it stops in 2024, and its Time column mixes m/d/Y with Y-m-d between
-# contracts (the known Barchart quirk). A basis panel off that would be wrong
-# more often than right. VIX1D/VIX9D against VIX carry the same "front of the
-# curve is dislocated" information from data that is clean and current.
+# The VIX futures come from CBOE's per-contract settlement files (2013 on), see
+# "VIX futures" below - NOT from Barchart/Futures/VIX, which stops in 2024 and
+# whose Time column mixes m/d/Y with Y-m-d between contracts.
 # ---------------------------------------------------------------------------
 
 CBOE_URL <- "https://cdn.cboe.com/api/global/us_indices/daily_prices/%s_History.csv"
@@ -89,6 +86,50 @@ fetch_yahoo <- function(ticker, series) {
 }
 fetch_spx <- function() fetch_yahoo("^GSPC", VIX_SPOT)
 
+# The curve as it stands now, for the curve plot: the CBOE files are daily
+# closes and its delayed-quote endpoint refuses scripted requests, so this is
+# Yahoo's quote per index. Returns one row per tenor (value, quote time), or
+# NULL if any tenor is missing - a curve stitched from quotes and closes would
+# show kinks that are not there. Never written to the cache.
+fetch_vix_now <- function(syms = VIX_TERM) {
+    res <- list()
+    pool <- curl::new_pool()
+    for (s in syms) local({
+        k <- s
+        h <- curl::new_handle(useragent = "Mozilla/5.0", timeout = 8)
+        curl::curl_fetch_multi(
+            paste0("https://query1.finance.yahoo.com/v8/finance/chart/%5E", k,
+                   "?range=1d&interval=1d"),
+            handle = h, pool = pool,
+            done = function(r) {
+                m <- try(jsonlite::fromJSON(rawToChar(r$content),
+                                            simplifyVector = FALSE)$chart$result[[1]]$meta,
+                         silent = TRUE)
+                if (r$status_code == 200 && !inherits(m, "try-error") &&
+                    is.numeric(m$regularMarketPrice) && m$regularMarketPrice > 0 &&
+                    is.numeric(m$regularMarketTime))
+                    res[[k]] <<- tibble::tibble(
+                        series = k, value = m$regularMarketPrice,
+                        time = as.POSIXct(m$regularMarketTime, origin = "1970-01-01",
+                                          tz = "America/New_York"))
+            },
+            fail = function(msg) NULL)
+    })
+    try(curl::multi_run(timeout = 10, pool = pool), silent = TRUE)
+    if (!all(syms %in% names(res))) {
+        warning("no current quote for ", paste(setdiff(syms, names(res)), collapse = ", "))
+        return(NULL)
+    }
+    dplyr::bind_rows(res[syms])
+}
+
+vix_prev_session <- function() {
+    hol <- as.Date(timeDate::holidayNYSE(as.numeric(format(Sys.Date(), "%Y")) + (-1:0)))
+    d <- Sys.Date() - 1
+    while (format(d, "%u") %in% c("6", "7") || d %in% hol) d <- d - 1
+    d
+}
+
 update_vix_complex <- function(cache_file, force = FALSE) {
     have <- if (file.exists(cache_file)) arrow::read_parquet(cache_file) else NULL
     # CBOE posts after the close, so "the previous session or later" is fresh
@@ -97,13 +138,7 @@ update_vix_complex <- function(cache_file, force = FALSE) {
     # stale all weekend and all Monday, and every start re-fetched (~5s).
     # a cache written before a series was added to the lists is stale too
     want <- unique(c(VIX_ALL, VIX_SPOT, VIX_XASSET$key))
-    prev_session <- local({
-        hol <- as.Date(timeDate::holidayNYSE(as.numeric(format(Sys.Date(), "%Y")) + (-1:0)))
-        d <- Sys.Date() - 1
-        while (format(d, "%u") %in% c("6", "7") || d %in% hol) d <- d - 1
-        d
-    })
-    fresh <- !is.null(have) && max(have$date) >= prev_session &&
+    fresh <- !is.null(have) && max(have$date) >= vix_prev_session() &&
         all(want %in% unique(have$series))
     if (fresh && !force) return(have)
     print("Fetching the CBOE volatility index complex...")
@@ -130,6 +165,86 @@ update_vix_complex <- function(cache_file, force = FALSE) {
 }
 
 # ---------------------------------------------------------------------------
+# VIX futures: daily settlements of every MONTHLY contract, one CBOE file per
+# contract. The first run pulls ~170 files; after that only contracts that had
+# not expired at the last cached session. Weeklies are left out: M1 has to mean
+# the same thing on every day of the history.
+# ---------------------------------------------------------------------------
+VX_LIST_URL <- "https://www.cboe.com/us/futures/market_statistics/historical_data/product/list/VX/"
+VX_N <- 8   # M1..M8, as far out as the ORATS VIX chain reaches
+
+update_vix_futures <- function(cache_file, force = FALSE) {
+    have <- if (file.exists(cache_file)) arrow::read_parquet(cache_file) else NULL
+    if (!force && !is.null(have) && max(have$date) >= vix_prev_session()) return(have)
+    print("Fetching the VIX futures settlements...")
+    lst <- try(dplyr::bind_rows(jsonlite::fromJSON(VX_LIST_URL)), silent = TRUE)
+    if (inherits(lst, "try-error") || !all(c("duration_type", "expire_date", "path") %in% names(lst))) {
+        warning("CBOE futures list unreachable - using the cached settlements"); return(have)
+    }
+    lst <- lst %>% dplyr::filter(duration_type == "M") %>%
+        dplyr::transmute(expiry = as.Date(expire_date), url = paste0("https://cdn.cboe.com/", path))
+    if (!force && !is.null(have))
+        lst <- lst %>% dplyr::filter(expiry >= max(have$date) | !expiry %in% have$expiry)
+    one <- function(expiry, url) {
+        df <- try(readr::read_csv(url, show_col_types = FALSE, progress = FALSE), silent = TRUE)
+        if (inherits(df, "try-error") || !all(c("Trade Date", "Settle") %in% names(df))) {
+            warning("no settlements for the VX contract expiring ", expiry); return(NULL)
+        }
+        # Settle is 0, not blank, on days a contract had none
+        tibble::tibble(date = as.Date(df$`Trade Date`), expiry = expiry,
+                       settle = suppressWarnings(as.numeric(df$Settle))) %>%
+            dplyr::filter(!is.na(date), is.finite(settle), settle > 0)
+    }
+    got <- dplyr::bind_rows(purrr::map2(as.list(lst$expiry), lst$url, one))
+    if (!nrow(got)) return(have)
+    # a contract whose file failed keeps its cached rows
+    if (!is.null(have)) got <- dplyr::bind_rows(dplyr::filter(have, !expiry %in% got$expiry), got)
+    got <- got %>% dplyr::arrange(date, expiry)
+    arrow::write_parquet(got, cache_file)
+    got
+}
+
+# date x M1..M8. A contract leaves the curve ON its expiry date: it settles at
+# that morning's open. Ranked over listed expiries, not over the rows present,
+# so a missing settlement leaves a hole instead of shifting M3 into M2's place.
+vix_futures_wide <- function(fut, n = VX_N) {
+    ex <- sort(unique(fut$expiry))
+    fut %>%
+        dplyr::mutate(m = match(expiry, ex) - findInterval(date, ex)) %>%
+        dplyr::filter(m >= 1, m <= n) %>%
+        dplyr::transmute(date, m = paste0("M", m), settle) %>%
+        tidyr::pivot_wider(names_from = m, values_from = settle) %>%
+        dplyr::select(date, dplyr::any_of(paste0("M", seq_len(n)))) %>%
+        dplyr::arrange(date)
+}
+
+# The futures now. In the ORATS delayed feed each VIX expiry's stockPrice is the
+# future its options price off. ONE API call each time, so it is not on a timer.
+# Weekly expiries are dropped by matching the listed monthlies (a day's slack for
+# holiday-shifted expiries). NULL unless M1..M8 are all there.
+fetch_vix_fut_now <- function(token, expiries, n = VX_N) {
+    js <- try(jsonlite::fromJSON(RCurl::getURL(
+        sprintf("https://api.orats.io/datav2/monies/implied?token=%s&ticker=VIX", token),
+        .opts = list(followlocation = TRUE, timeout = 30)))$data, silent = TRUE)
+    if (inherits(js, "try-error") || !is.data.frame(js) ||
+        !all(c("expirDate", "stockPrice", "quoteDate") %in% names(js))) {
+        warning("no current VIX futures from ORATS"); return(NULL)
+    }
+    today <- as.Date(format(Sys.time(), tz = "America/New_York"))
+    ex <- utils::head(sort(unique(expiries[expiries > today])), n)
+    if (length(ex) < n) return(NULL)
+    i <- vapply(ex, function(e) {
+        gap <- abs(as.numeric(as.Date(js$expirDate) - e))
+        if (min(gap) <= 1) which.min(gap) else NA_integer_
+    }, integer(1))
+    v <- suppressWarnings(as.numeric(js$stockPrice[i]))
+    if (anyNA(v) || any(v <= 0)) { warning("ORATS VIX curve is incomplete"); return(NULL) }
+    tm <- as.POSIXct(js$quoteDate[i], format = "%Y-%m-%dT%H:%M:%S", tz = "UTC")
+    attr(tm, "tzone") <- "America/New_York"
+    tibble::tibble(series = paste0("M", seq_len(n)), expiry = ex, value = v, time = tm)
+}
+
+# ---------------------------------------------------------------------------
 # Derived series. Everything a ratio, because a level tells you nothing without
 # the rest of the curve to compare it to - and everything then ranked, because
 # a ratio tells you nothing without its own history. Both of Sinclair's tools:
@@ -151,13 +266,22 @@ update_vix_complex <- function(cache_file, force = FALSE) {
 # and none on the days it did not. Dropping rows without it removes all 33
 # holidays and keeps the four days (1991-03-01, 1997-01-31, 1997-11-26,
 # 1999-12-31) where the VIX file itself is missing and the gap is real.
+#
+# Exception, the newest days only: Yahoo can post a blank ^GSPC bar for the
+# last session (2026-12-22), which hid a close CBOE had already published. A day
+# after the last SPX bar is kept if most of the other series printed - on a
+# holiday only VIX does. Its SPX-based columns stay NA until Yahoo fills in.
 vix_wide <- function(vix_long, trading_days_only = TRUE) {
     w <- tidyr::pivot_wider(vix_long, names_from = series, values_from = close) %>%
         dplyr::arrange(date)
     has_spx <- VIX_SPOT %in% names(w) &&
         sum(!is.na(w[[VIX_SPOT]])) > 0.5 * nrow(w)   # guard: the SPX pull can fail
-    if (trading_days_only && has_spx)
-        w <- w %>% dplyr::filter(!is.na(.data[[VIX_SPOT]]))
+    if (trading_days_only && has_spx) {
+        spx_ok  <- !is.na(w[[VIX_SPOT]])
+        others  <- setdiff(names(w), c("date", "VIX", VIX_SPOT))
+        printed <- rowMeans(!is.na(w[others])) > 0.5
+        w <- w[spx_ok | (w$date > max(w$date[spx_ok]) & printed), ]
+    }
     w
 }
 

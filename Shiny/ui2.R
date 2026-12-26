@@ -591,7 +591,9 @@ structure_legs <- function(structure, side, k1, k2) {
         "Straddle"      = tibble(cp = c("call", "put"), strike = c(k1, k1), pos = c(-1, -1)),
         "Strangle"      = tibble(cp = c("put", "call"), strike = c(k1, k2), pos = c(-1, -1)),
         "Call vertical" = tibble(cp = c("call", "call"), strike = c(k1, k2), pos = c(-1, +1)),
-        "Put vertical"  = tibble(cp = c("put", "put"),  strike = c(k2, k1), pos = c(-1, +1)))
+        "Put vertical"  = tibble(cp = c("put", "put"),  strike = c(k2, k1), pos = c(-1, +1)),
+        "Call"          = tibble(cp = "call", strike = k1, pos = -1),
+        "Put"           = tibble(cp = "put",  strike = k1, pos = -1))
     if (side == "Buy") legs$pos <- -legs$pos
     legs
 }
@@ -633,6 +635,10 @@ price_structure <- function(ch_exp, legs, side) {
 # the value at HV252 is where the edge against a year of realized is gone.
 fair_grid <- function(legs, S, T, vols, r = 0.04, credit_side = TRUE) {
     sgn <- if (credit_side) -1 else 1
+    ok <- is.finite(vols) & vols > 0
+    # no realized vol at all (a ticker outside the core universe): the rowwise
+    # sum below errors on zero rows and would take the whole summary with it
+    if (!any(ok)) return(tibble(assumption = character(0), vol = numeric(0), value = numeric(0)))
     tibble(assumption = names(vols), vol = unname(vols)) %>%
         dplyr::filter(is.finite(vol), vol > 0) %>%
         rowwise() %>%
@@ -645,7 +651,7 @@ fair_grid <- function(legs, S, T, vols, r = 0.04, credit_side = TRUE) {
 # the premium; vertical: width less credit; long anything: the debit.
 approx_margin <- function(structure, side, k1, k2, S, net_premium) {
     if (side == "Buy") return(net_premium * 100)
-    if (structure %in% c("Straddle", "Strangle")) return((0.20 * S + net_premium) * 100)
+    if (structure %in% c("Straddle", "Strangle", "Call", "Put")) return((0.20 * S + net_premium) * 100)
     (abs(k2 - k1) - net_premium) * 100
 }
 
@@ -732,6 +738,322 @@ ladder_checks <- function(ce) {
             ifelse(is.finite(density) & density < 0, "butterfly ", ""),
             ifelse(is.finite(p_below) & is.finite(p_above) &
                    abs(p_below + p_above - 1) > PC_TOL, "put/call ", ""))))
+}
+
+# The open book as the pricer needs it: one list per [[position]], NULL where the
+# legs are not one of the pricer's structures. Hand-rolled because RcppTOML
+# refuses the mixed arrays in `legs` ([180.0, "C"]). The comment lines inside a
+# block come back as `notes`: that is where a trade's own exit rules are written.
+CHAIN_ONE_STRIKE <- c("Straddle", "Call", "Put")
+
+read_positions <- function(file) {
+    l <- tryCatch(readLines(file, warn = FALSE), error = function(e) character(0))
+    at <- grep("^\\s*\\[\\[position\\]\\]", l)
+    if (!length(at)) return(list())
+    ends <- c(at[-1] - 1, length(l))
+    out <- Map(function(a, b) {
+        if (b <= a) return(NULL)
+        raw_blk <- l[(a + 1):b]; is_note <- grepl("^\\s*#", raw_blk)
+        blk <- sub('\\s+#[^"]*$', "", raw_blk[!is_note & nzchar(trimws(raw_blk))])
+        val <- function(k) {
+            m <- regmatches(blk, regexec(paste0("^\\s*", k, '\\s*=\\s*"?([^"]*)"?\\s*$'), blk))
+            m <- Filter(length, m); if (length(m)) trimws(m[[1]][2]) else NA_character_
+        }
+        i <- grep("^\\s*legs\\s*=", blk)[1]; if (is.na(i)) return(NULL)
+        nxt <- grep("^\\s*[A-Za-z_]+\\s*=", blk); nxt <- nxt[nxt > i]
+        txt <- paste(blk[i:(if (length(nxt)) nxt[1] - 1 else length(blk))], collapse = " ")
+        pat <- '\\[\\s*([0-9.]+)\\s*,\\s*"([PC])"\\s*(?:,\\s*(-?[0-9.]+)\\s*)?\\]'
+        raw <- regmatches(txt, gregexpr(pat, txt, perl = TRUE))[[1]]
+        g <- regmatches(raw, regexec(pat, raw, perl = TRUE))
+        if (!length(g)) return(NULL)
+        list(name = val("name"), ticker = toupper(val("ticker")), expiry = val("expiry"),
+             lots = as.integer(val("lots")), entry = as.numeric(val("entry")), side = val("side"),
+             strategy = val("strategy"), source = val("source"), opened = val("opened"),
+             notes = sub("^\\s*#\\s?", "", raw_blk[is_note]), has_stock = any(grepl("^\\s*stock\\s*=", blk)),
+             strike = as.numeric(vapply(g, `[`, "", 2)), cp = vapply(g, `[`, "", 3),
+             mult = vapply(g, function(x) if (nzchar(x[4])) as.numeric(x[4]) else 1, 0))
+    }, at, ends)
+    Filter(Negate(is.null), out)
+}
+
+# Position -> pricer inputs. The structure is recognised by rebuilding its legs
+# with structure_legs() and demanding they match, so a ratio, a condor or a
+# vertical booked with the wrong side comes back NULL instead of mispriced.
+position_inputs <- function(p) {
+    side <- if (identical(p$side, "short")) "Sell" else "Buy"
+    want <- paste(ifelse(p$cp == "C", "call", "put"), p$strike,
+                  (if (side == "Sell") -1 else 1) * p$mult)
+    k <- range(p$strike)
+    for (st in c("Straddle", "Strangle", "Call vertical", "Put vertical", "Call", "Put")) {
+        if ((st %in% CHAIN_ONE_STRIKE) != (k[1] == k[2])) next
+        lg <- structure_legs(st, side, k[1], k[2])
+        if (setequal(paste(lg$cp, lg$strike, lg$pos), want) && nrow(lg) == length(want))
+            return(c(p, list(structure = st, trade = side, k1 = k[1], k2 = k[2])))
+    }
+    NULL
+}
+
+# P&L of a priced structure over spot x calendar date, dollars per contract.
+# Same assumptions as the payoff chart (each leg keeps its own mid IV, entry at
+# mid, or at pr$entry when one is given) plus a parallel IV shock in vol points, held from today to expiry. The
+# entry premium is NOT shocked: the shock is what happens after the fill.
+# Rows = spot, columns = calendar days left. The expiry column is intrinsic, so
+# the shock cannot move it. ORATS' dte counts today (a 0DTE prints dte 1), so
+# cal_days = expiry - quote date is passed in and pr$T is spread over it: the
+# first column is then exactly the payoff chart's "today" line.
+entry_shift <- function(pr) {
+    # legs are marked against today's mid; this moves the zero to the real fill
+    if (is.null(pr$entry)) 0 else (if (pr$credit_side) 1 else -1) * (pr$entry - pr$mid)
+}
+
+pnl_grid <- function(pr, cal_days, shock_pts = 0, n_spot = 121, max_cols = 91) {
+    lg <- pr$legs
+    iv <- ifelse(is.finite(lg$iv) & lg$iv > 0, lg$iv, pr$atm_iv)
+    iv <- pmax(iv + shock_pts / 100, 0.01)
+    sd_move <- max(pr$atm_iv * sqrt(max(pr$T, 1 / 365)), 0.03)
+    S <- pr$S * exp(seq(-3 * sd_move, 3 * sd_move, length.out = n_spot))
+    left <- unique(round(seq(cal_days, 0, length.out = min(cal_days + 1, max_cols))))
+    z <- matrix(0, n_spot, length(left))
+    for (j in seq_along(left)) for (i in seq_len(nrow(lg))) {
+        K <- lg$strike[i]; t <- pr$T * left[j] / cal_days; call <- lg$cp[i] == "call"
+        val <- if (t <= 0) pmax(if (call) S - K else K - S, 0) else {
+            d1 <- (log(S / K) + (CHAIN_RFR + iv[i]^2 / 2) * t) / (iv[i] * sqrt(t))
+            d2 <- d1 - iv[i] * sqrt(t); disc <- K * exp(-CHAIN_RFR * t)
+            if (call) S * pnorm(d1) - disc * pnorm(d2) else disc * pnorm(-d2) - S * pnorm(-d1)
+        }
+        z[, j] <- z[, j] + lg$pos[i] * (val - lg$mid[i])
+    }
+    list(S = S, left = left, pnl = 100 * (z + entry_shift(pr)))
+}
+
+# The grid drawn: blue = profit, red = loss, black line = break-even, and for a
+# credit the red line is the usual 2x stop (the structure marks at twice the credit,
+# i.e. a loss equal to the credit). The grey dashes are the +-1 sd move at
+# today's ATM IV, which says how ordinary a move into a zone would be. Colours
+# saturate at 2x the premium so a short tail does not wash out the rest; the
+# hover carries the true number.
+pnl_heatmap <- function(pr, quote_date, expiry, shock_pts = 0, qty = 1, label = "") {
+    g <- pnl_grid(pr, as.numeric(as.Date(expiry) - as.Date(quote_date)), shock_pts)
+    z <- g$pnl * qty
+    dates <- as.Date(expiry) - g$left
+    entry <- if (is.null(pr$entry)) pr$mid else pr$entry
+    prem <- abs(entry) * 100 * qty
+    lim  <- max(2 * prem, 1)
+    pct  <- if (prem > 0) 100 * z / prem else z * NA
+    txt <- matrix(sprintf("%s (%dd left)<br>spot %.2f (%+.1f%%)<br>P&L %s$%s (%+.0f%% of premium)",
+                          rep(format(dates, "%a %d %b %Y"), each = length(g$S)),
+                          rep(as.integer(g$left), each = length(g$S)),
+                          rep(g$S, length(dates)), rep(100 * (g$S / pr$S - 1), length(dates)),
+                          ifelse(z < 0, "-", "+"),
+                          trimws(format(round(abs(z)), big.mark = ",", scientific = FALSE)), pct),
+                  nrow = nrow(z))
+    p <- plot_ly() %>%
+        add_heatmap(x = dates, y = g$S, z = z, text = txt, hoverinfo = "text",
+                    zmin = -lim, zmax = lim, zsmooth = "best",
+                    colorscale = list(list(0, "#b2182b"), list(0.25, "#ef8a62"), list(0.5, "#f7f7f7"),
+                                      list(0.75, "#67a9cf"), list(1, "#2166ac")),
+                    colorbar = list(title = "P&L, $"))
+    # contourLines wants increasing x; NA between pieces keeps them separate
+    add_level <- function(p, level, name, col) {
+        cl <- grDevices::contourLines(as.numeric(dates), g$S, t(z), levels = level)
+        if (!length(cl)) return(p)
+        xs <- unlist(lapply(cl, function(k) c(k$x, NA))); ys <- unlist(lapply(cl, function(k) c(k$y, NA)))
+        # fractional days go through as datetimes, or plotly snaps them to midnight
+        add_trace(p, x = as.POSIXct(xs * 86400, origin = "1970-01-01", tz = "UTC"), y = ys,
+                  type = "scatter", mode = "lines", name = name, hoverinfo = "skip",
+                  connectgaps = FALSE, line = list(color = col, width = 2.5))
+    }
+    p <- add_level(p, 0, "break-even", "black")
+    if (pr$credit_side && prem > 0)
+        p <- add_level(p, -prem, sprintf("2x credit (mark %.2f)", 2 * entry), "#d62728")
+    el <- (max(g$left) - g$left) / 365
+    for (sgn in c(1, -1))
+        p <- add_trace(p, x = dates, y = pr$S * exp(sgn * pr$atm_iv * sqrt(el)), type = "scatter",
+                       mode = "lines", name = "+-1 sd at ATM IV", legendgroup = "sd",
+                       showlegend = sgn == 1, hoverinfo = "skip",
+                       line = list(color = "#555555", dash = "dash", width = 1.5))
+    hl <- function(y, dash) list(type = "line", x0 = 0, x1 = 1, xref = "paper", y0 = y, y1 = y,
+                                 line = list(color = "#444444", dash = dash, width = 1))
+    p %>% layout(xaxis = list(title = "", range = as.character(range(dates))),
+                 yaxis = list(title = "underlying (dotted = spot, thin = strikes)", range = range(g$S)),
+                 shapes = c(list(hl(pr$S, "dot")), lapply(unique(pr$legs$strike), hl, dash = "solid")),
+                 legend = list(orientation = "h", y = -0.12), font = list(size = 13),
+                 title = list(x = 0, xanchor = "left", font = list(size = 15),
+                              text = sprintf("<b>P&L by spot and date: %s | IV shock %+d pts | x%d, entry %.2f%s</b>",
+                                             label, as.integer(shock_pts), as.integer(qty), entry,
+                                             if (is.null(pr$entry)) " (mid)" else ""))) %>%
+        config(responsive = TRUE, displaylogo = FALSE)
+}
+
+# The spots that would put a credit's mark at twice its entry right now, IV
+# unchanged: the nearest one below and above, inside +-3 sd to expiry.
+spot_at_2x <- function(pr, cal_days) {
+    entry <- if (is.null(pr$entry)) pr$mid else pr$entry
+    g <- pnl_grid(pr, cal_days, n_spot = 601); S <- pr$S
+    hit <- g$pnl[, 1] <= -100 * entry
+    lo <- g$S[hit & g$S < S]; hi <- g$S[hit & g$S > S]
+    out <- paste(c(if (length(lo)) sprintf("%.2f (%+.0f%%)", max(lo), 100 * (max(lo) / S - 1)),
+                   if (length(hi)) sprintf("%.2f (%+.0f%%)", min(hi), 100 * (min(hi) / S - 1))), collapse = " / ")
+    if (nzchar(out)) out else "beyond 3 sd"
+}
+
+# The 15/20/25-delta strangles and the ATM straddle of one expiry, side by
+# side, as SHORT premium. Only strikes with a two-sided quote are considered,
+# so on a thin chain the delta actually found can be far from the target; it
+# is shown. No ranking: the tests found no reliable gain away from 20 delta, so
+# 15-25 is a zone and the quote decides within it.
+strangle_compare <- function(ce, targets = c(0.15, 0.20, 0.25)) {
+    S <- ce$stockPrice[1]; cal <- as.numeric(ce$expirDate[1] - as.Date(ce$quoteTime[1]))
+    ok_c <- ce[ce$callBidPrice > 0 & ce$callAskPrice > 0 & ce$callMidIv > 0, ]
+    ok_p <- ce[ce$putBidPrice > 0 & ce$putAskPrice > 0 & ce$putMidIv > 0, ]
+    both <- ok_c[ok_c$strike %in% ok_p$strike, ]
+    if (!nrow(both)) return(NULL)
+    atm <- both[which.min(abs(both$delta - 0.5)), ]
+    atm_iv <- (atm$callMidIv + atm$putMidIv) / 2; T <- ce$dte[1] / 365; sd <- atm_iv * sqrt(T)
+    one <- function(label, structure, k1, k2) {
+        pr <- price_structure(ce, structure_legs(structure, "Sell", k1, k2), "Sell")
+        if (is.null(pr) || !is.finite(pr$mid) || pr$mid <= 0) return(NULL)
+        pr$S <- S; pr$T <- T; pr$dte <- ce$dte[1]; pr$atm_iv <- atm_iv
+        be <- c(k1 - pr$mid, k2 + pr$mid)
+        m <- approx_margin(structure, "Sell", k1, k2, S, pr$mid)
+        d <- pr$legs$delta[match(c("put", "call"), pr$legs$cp)]
+        tibble(label, structure, k1, k2, d_put = d[1], d_call = d[2], mid = pr$mid, bid = pr$touch,
+               hs = 100 * (pr$mid - pr$touch) / pr$mid, be_lo = be[1], be_hi = be[2],
+               be_lo_pct = 100 * (be[1] / S - 1), be_hi_pct = 100 * (be[2] / S - 1),
+               be_lo_sd = log(pmax(be[1], 0.01) / S) / sd, be_hi_sd = log(be[2] / S) / sd,
+               margin = m, yield = 100 * 100 * pr$mid / m, theta = 100 * pr$theta, vega = 100 * pr$vega,
+               at2x = if (cal > 0) spot_at_2x(pr, cal) else "expires today")
+    }
+    put_side <- ok_p[ok_p$strike < S, ]; call_side <- ok_c[ok_c$strike > S, ]
+    rows <- if (nrow(put_side) && nrow(call_side)) lapply(targets, function(d)
+        one(sprintf("%.0f\u0394 strangle", 100 * d), "Strangle",
+            put_side$strike[which.min(abs(-put_side$putDelta - d))],
+            call_side$strike[which.min(abs(call_side$delta - d))]))
+    out <- bind_rows(c(rows, list(one("ATM straddle", "Straddle", atm$strike, atm$strike))))
+    if (!nrow(out)) return(NULL)
+    # tightest among the strangles only: a straddle's bigger premium always
+    # makes its spread look small in percent
+    g <- out$structure == "Strangle"
+    out$tightest <- g & round(out$hs, 2) == suppressWarnings(min(round(out$hs[g], 2)))
+    out
+}
+
+# How old the quotes are, judged on the New York clock. The delayed feed is
+# ~15 min behind by itself, so a fresh pull already reads 15; red starts at 30.
+QUOTE_MAX_MIN <- 30
+quote_age <- function(qt, now = Sys.time()) {
+    if (!length(qt) || is.na(qt)) return(list(old = TRUE, text = "quote time unknown"))
+    ny <- as.POSIXlt(now, tz = "America/New_York"); day <- as.Date(format(ny, "%Y-%m-%d"))
+    thu <- as.Date(sprintf("%s-11-%02d", format(ny, "%Y"), 1:30)); thu <- thu[format(thu, "%u") == "4"][4]
+    early <- day == thu + 1 || format(day, "%m-%d") %in% c("07-03", "12-24")      # 13:00 close
+    hm <- ny$hour * 60 + ny$min
+    is_open <- nyse_sessions(day - 1, day) == 1 && hm >= 9 * 60 + 30 && hm < (if (early) 13 else 16) * 60
+    age <- as.numeric(difftime(now, qt, units = "mins"))
+    if (!is_open) return(list(old = FALSE, text = "market closed"))
+    list(old = age > QUOTE_MAX_MIN,
+         text = if (age > 24 * 60) sprintf("%.0f days old", age / 1440)
+                else if (age > 120) sprintf("%.1f hours old", age / 60) else sprintf("%.0f min old", age))
+}
+
+# ---- position health ----
+# Every open position on one screen, priced off the chains the daily book mark
+# saved (Journal/book/cache_chains, written by run_book.sh). NO ORATS call, so
+# it is exactly as fresh as that run, and the tab says when that was. Legs are
+# priced as mark_book.py prices them - mid, or the ORATS model value when there
+# is no bid and the ask is above 0.10; a vertical held inside [0, width] - so
+# the P&L here is the dashboard's.
+BOOK_CHAINS  <- "/home/marco/trading/Journal/book/cache_chains"
+DOM_LIMIT    <- 0.065                    # % of margin per session (journal, 2026-12-23)
+DOM_RULE_DAY <- as.Date("2026-12-23")    # the rule covers trades opened from here on
+
+# trading sessions after `from`, up to and including `to`
+nyse_sessions <- function(from, to) {
+    if (is.na(from) || is.na(to) || to <= from) return(0L)
+    d <- seq(from + 1, to, by = "day")
+    yrs <- as.numeric(format(from, "%Y")):as.numeric(format(to, "%Y"))
+    sum(!format(d, "%u") %in% c("6", "7") & !d %in% as.Date(timeDate::holidayNYSE(yrs)))
+}
+
+read_saved_chain <- function(ticker, expiry, dir = BOOK_CHAINS) {
+    f <- file.path(dir, paste0(ticker, ".csv")); if (!file.exists(f)) return(NULL)
+    ch <- as_tibble(data.table::fread(f, showProgress = FALSE, colClasses = list(character = c("expirDate", "quoteDate"))))
+    ch %>% dplyr::filter(expirDate == expiry) %>%
+        mutate(putDelta = delta - 1,
+               quoteTime = as.POSIXct(quoteDate, format = "%Y-%m-%dT%H:%M:%S", tz = "UTC"))
+}
+
+# One position -> one row. ce = its expiry in the saved chain, spot0 = the
+# underlying on the entry day (for the house margin, 20% of spot at entry +
+# credit). sev orders the table: 2 = act or decide, 1 = look, 0 = nothing.
+position_health <- function(p, ce, spot0 = NA_real_, today = Sys.Date()) {
+    q <- position_inputs(p); expiry <- as.Date(p$expiry)
+    row <- tibble(position = p$name, days = as.integer(expiry - today), sessions = nyse_sessions(today, expiry),
+                  spot = NA_real_, entry = p$entry, mark = NA_real_, pnl = NA_real_, pnl_close = NA_real_,
+                  to2x = NA_real_, strike = NA_character_, room = NA_real_, room_sd = NA_real_,
+                  spot2x = NA_character_, buyback = NA_real_, quote = as.POSIXct(NA), flags = "", sev = 0)
+    bad <- function(msg) { row$flags <- msg; row$sev <- 2; row }
+    if (is.null(q)) return(bad("legs not recognised"))
+    if (is.null(ce) || !nrow(ce)) return(bad("no saved chain for this expiry"))
+    pr <- price_structure(ce, structure_legs(q$structure, q$trade, q$k1, q$k2), q$trade)
+    if (is.null(pr)) return(bad("strike not in the saved chain"))
+    lg <- pr$legs; credit <- pr$credit_side; sgn <- if (credit) -1 else 1
+    nobid <- !(lg$bid > 0) & lg$ask > 0.10
+    lg$mid <- ifelse(nobid & is.finite(lg$model) & lg$model >= 0, pmin(lg$model, lg$ask), lg$mid)
+    mark <- sgn * sum(lg$pos * lg$mid)
+    if (grepl("vertical", q$structure)) mark <- min(max(mark, 0), q$k2 - q$k1)
+    if (!is.finite(mark)) return(bad("a leg has no price"))
+    out <- sgn * sum(lg$pos * ifelse(lg$pos < 0, lg$ask, lg$bid))     # closing at the quoted prices
+    usd <- function(v) -sgn * (p$entry - v) * 100 * p$lots
+    atm <- ce[which.min(abs(ce$delta - 0.5)), ]
+    S <- ce$stockPrice[1]; quote_day <- as.Date(ce$quoteTime[1])
+    pr$legs <- lg; pr$mid <- mark; pr$entry <- p$entry; pr$S <- S; pr$T <- ce$dte[1] / 365; pr$dte <- ce$dte[1]
+    pr$atm_iv <- (atm$callMidIv + atm$putMidIv) / 2
+    row$spot <- S; row$mark <- mark; row$quote <- ce$quoteTime[1]
+    row$pnl <- usd(mark); row$pnl_close <- usd(out)
+    # Cabreras trades are held to her plan and never judged: price and mechanical
+    # facts only, no 2x line
+    own <- !identical(p$strategy, "cabreras")
+    flags <- character(0); sev <- 0
+    add <- function(txt, s) { flags <<- c(flags, txt); sev <<- max(sev, s) }
+
+    if (credit && own) {
+        row$to2x <- 100 * mark / (2 * p$entry)
+        if (row$to2x >= 100) add("AT/PAST 2x credit", 2) else if (row$to2x >= 75) add("near 2x credit", 1)
+        if (is.finite(pr$atm_iv) && pr$atm_iv > 0 && expiry > quote_day && row$to2x < 100) {
+            row$spot2x <- spot_at_2x(pr, as.numeric(expiry - quote_day))
+        }
+    }
+    sh <- lg[lg$pos < 0, ]
+    if (nrow(sh)) {
+        # + = out of the money, - = in the money
+        room <- ifelse(sh$cp == "call", sh$strike / S - 1, 1 - sh$strike / S)
+        i <- which.min(room)
+        row$strike  <- paste0(sh$strike[i], if (sh$cp[i] == "call") "C" else "P")
+        row$room    <- 100 * room[i]
+        row$room_sd <- sign(room[i]) * abs(log(sh$strike[i] / S)) / (pr$atm_iv * sqrt(pr$T))
+        # one side of a straddle nearly always is, so it says nothing there
+        if (room[i] < 0 && q$structure != "Straddle") add(paste("short", row$strike, "is in the money"), 1)
+    }
+    if (row$days < 0) add("EXPIRED - still in the book", 2)
+    else if (row$sessions <= 1) add(if (row$sessions == 0) "expires today" else "expires next session", 2)
+    else if (row$sessions <= 5) add(sprintf("expires in %d sessions", row$sessions), 1)
+    # A pointer, not a reading: the notes keep superseded exits next to live ones
+    nd <- unique(unlist(regmatches(p$notes, gregexpr("20[0-9]{2}-[0-9]{2}-[0-9]{2}", p$notes))))
+    nd <- sort(as.Date(nd)); nd <- nd[nd >= today & nd <= today + 7]
+    if (length(nd)) add(paste("notes mention", paste(format(nd, "%m-%d"), collapse = ", ")),
+                        if (min(nd) <= today + 3) 2 else 1)
+    # The journal's dominated-position rule: screener strangles, winners only
+    if (identical(p$source, "screener") && q$structure == "Strangle" && credit && is.finite(spot0)) {
+        left <- nyse_sessions(quote_day, expiry)
+        if (left > 0) row$buyback <- 100 * out / ((0.20 * spot0 + p$entry) * left)
+        if (is.finite(row$buyback) && row$buyback < DOM_LIMIT && out < p$entry)
+            add(if (isTRUE(as.Date(p$opened) >= DOM_RULE_DAY)) "may close if a new screener trade needs the room"
+                else "cheap to buy back, but opened before that rule: hold", if (isTRUE(as.Date(p$opened) >= DOM_RULE_DAY)) 1 else 0)
+    }
+    if (any(nobid)) add("a leg has no bid: model price used", 0)
+    if (isTRUE(p$has_stock)) add("share hedge NOT included", 1)
+    row$flags <- paste(flags, collapse = "; "); row$sev <- sev
+    row
 }
 
 # ---- CHAIN END ----
@@ -935,6 +1257,7 @@ ui <- fillPage(
                          column(width = 2, class = "sidebar",
                                 wellPanel(
                                     h3("Chain"),
+                                    selectInput("c_position", "Load a held position", choices = c("-" = "")),
                                     textInput("c_ticker", "Ticker", value = "SPY"),
                                     actionButton("c_refresh", "Refresh quotes"),
                                     helpText("ORATS delayed feed; cached 10 min per ticker."),
@@ -944,15 +1267,19 @@ ui <- fillPage(
                                                 min = 0.02, max = 0.98, value = c(0.05, 0.95), step = 0.01),
                                     h3("Pricer"),
                                     selectInput("c_structure", "Structure",
-                                                choices = c("Strangle", "Straddle", "Call vertical", "Put vertical")),
+                                                choices = c("Strangle", "Straddle", "Call vertical", "Put vertical",
+                                                            "Call", "Put")),
                                     selectInput("c_side", "Side", choices = c("Sell", "Buy")),
                                     selectInput("c_k1", "Strike 1 (lower)", choices = character(0)),
                                     selectInput("c_k2", "Strike 2 (upper)", choices = character(0)),
                                     helpText("Strangle: put K1 / call K2. Verticals: K1 < K2; ",
                                              "selling a call vertical is the bear call (short K1), ",
                                              "selling a put vertical is the bull put (short K2). ",
-                                             "Straddle uses K1 only."),
-                                    numericInput("c_qty", "Contracts", value = 1, min = 1, step = 1)
+                                             "Straddle, Call and Put use K1 only."),
+                                    numericInput("c_qty", "Contracts", value = 1, min = 1, step = 1),
+                                    textInput("c_entry", "Entry price (blank = mid)", value = ""),
+                                    helpText("Per structure, always positive. Cleared when the ",
+                                             "ticker, expiry, structure or strikes change.")
                                 )
                          ),
                          column(width = 10, class = "main",
@@ -960,11 +1287,14 @@ ui <- fillPage(
                                     div(style = "flex: 1 1 auto; overflow:auto; padding: 8px;",
                                         div(style = "background:#fff3cd; border:1px solid #ffe69c; color:#664d03; padding:10px 14px; margin:8px 0 12px 0; border-radius:4px;",
                                             tags$b("This tab calls the ORATS API."),
-                                            " Every new ticker - typed here or clicked through from the Dashboard - downloads that",
+                                            " Every new ticker - typed here, loaded from a held position or clicked through from the Dashboard - downloads that",
                                             " name's full strikes chain (0.3-5 MB) from the delayed feed, and so does the ",
-                                            tags$b("Refresh quotes"), " button. Changing expiry, strikes or structure does not:",
-                                            " the chain is cached in memory for 10 minutes per ticker, after which the next",
-                                            " interaction fetches it again. Nothing is written to disk."),
+                                            tags$b("Refresh quotes"), " button. Opening the app does not; the first visit to this tab does.",
+                                            " Changing expiry, strikes or structure never fetches, so ",
+                                            tags$b("the quotes on screen do not update by themselves"),
+                                            ": check the quote time below and press Refresh before relying on a price.",
+                                            " Going back to a ticker fetched in the last 10 minutes reuses that copy.",
+                                            " Nothing is written to disk."),
                                         h1("Expiry strip", style = "color: darkgray;"),
                                         htmlOutput("chain_status"),
                                         helpText("ATM IV per expiry with the FORWARD vol implied between ",
@@ -991,10 +1321,27 @@ ui <- fillPage(
                                                  "degrade deep in the money; wide strikes give a coarse density."),
                                         htmlOutput("chain_ladder_checks"),
                                         DTOutput("chain_ladder_tbl"),
+                                        h1("Strangle comparison", style = "color: darkgray;"),
+                                        helpText("Short premium in the selected expiry; click a row to load it into the pricer below. ",
+                                                 "Green: the tightest strangle quote (half-spread as % of the credit). Our tests found no ",
+                                                 "reliable gain in moving away from 20\u0394, so treat 15-25\u0394 as a zone and take the tighter ",
+                                                 "quote. Break-evens and margin use the mid; margin = 20% of spot + credit. ",
+                                                 "2x hit at: the spot that would double the mark right now with IV unchanged."),
+                                        DTOutput("chain_cmp_tbl"),
                                         h1("Structure pricer", style = "color: darkgray;"),
                                         htmlOutput("chain_pricer_summary"),
                                         DTOutput("chain_pricer_legs"),
                                         plotlyOutput("chain_payoff_plot", height = "460px"),
+                                        h3("P&L by spot and date", style = "color: darkgray;"),
+                                        sliderInput("c_iv_shock", "IV shock after entry (vol points, all strikes)",
+                                                    min = -30, max = 50, value = 0, step = 1, width = "420px"),
+                                        helpText("Black-Scholes P&L from the entry price (mid if blank), each leg at its own IV plus ",
+                                                 "the shock, held to expiry. Black line: break-even. Red line ",
+                                                 "(credits only): the structure marks at twice the credit, the ",
+                                                 "usual 2x stop - a position can have its own exit. Dashed: the +-1 sd move at today's ATM IV. Mid marks: ",
+                                                 "the spread to close is not included, and a real selloff also ",
+                                                 "changes the skew, which a parallel shock does not."),
+                                        plotlyOutput("chain_pnl_heat", height = "560px"),
                                         h3("Fair value across vol assumptions", style = "color: darkgray;"),
                                         helpText("Black-Scholes value of the structure at the core file's ",
                                                  "realized vols, at the midpoint between HV252 and the ",
@@ -1006,6 +1353,25 @@ ui <- fillPage(
                                 )
                          )
                      )
+                 )
+        )
+        ,
+        tabPanel("Positions",
+                 div(class = "container-fluid main", style = "padding: 8px 16px;",
+                     h1("Open positions", style = "color: darkgray;"),
+                     htmlOutput("book_status"),
+                     DTOutput("book_tbl"),
+                     htmlOutput("book_notes"),
+                     helpText("Uses the chains saved by the daily book mark (run_book.sh), never the ORATS API; it updates by ",
+                              "itself after each run. Red rows need a decision, amber ones a look. ",
+                              tags$b("% of 2x:"), " today's mark as a percent of twice the credit; 100 is the usual stop, but ",
+                              "a trade's own exit rules are in its notes, so click the row. ",
+                              tags$b("Room:"), " spot to the nearest short strike, in % and in sd at the ATM IV; negative = in the money. ",
+                              tags$b("2x hit at:"), " the spot that would put the mark at 2x credit right away with IV unchanged. ",
+                              tags$b("Buy-back:"), " for screener strangles, the ask over (margin x sessions left), margin = 20% of ",
+                              "spot at entry + credit. Below 0.065% the house rule (trades opened from 2026-12-23) lets you close, ",
+                              "but only if a new screener trade needs the room; it does not check the entry half-spread. ",
+                              "Cabreras trades show price and facts only.")
                  )
         )
         ,
@@ -3089,7 +3455,16 @@ server <- function(input, output, session) {
     # One fetch per ticker (debounced) or per Refresh click; every panel on
     # the tab reads the same cached frame.
     c_ticker_deb <- debounce(reactive(toupper(trimws(as.character(input$c_ticker)))), 600)
+    # Nothing is fetched until the tab is first opened: the expiry observer
+    # below runs whether or not the tab is visible, so without this every app
+    # start spent a call on the default ticker. The wait is longer than the
+    # ticker's debounce so that a Dashboard click-through, which sets the ticker
+    # and opens the tab together, does not fetch the default first.
+    c_opened <- reactiveVal(FALSE)
+    c_on_tab <- debounce(reactive(identical(input$tabs, "Chain")), 900)
+    observeEvent(c_on_tab(), if (c_on_tab()) c_opened(TRUE))
     chain_df <- reactive({
+        req(c_opened())
         input$c_refresh
         tk <- c_ticker_deb(); req(nzchar(tk))
         force <- isolate(input$c_refresh) > 0 && !is.null(chain_cache[[tk]]) &&
@@ -3115,11 +3490,89 @@ server <- function(input, output, session) {
         c(HV20 = cc$clsHvXern20d / 100, HV60 = cc$clsHvXern60d / 100, HV252 = cc$clsHvXern252d / 100)
     })
 
+    # ---- held positions ----
+    # Loading one means ticker -> chain -> expiry -> strikes, each a browser
+    # round trip, and the two observers below would put their defaults in on the
+    # way. So the position sits in c_pending until every input shows it, and
+    # those observers use its values instead of their defaults meanwhile.
+    c_book <- reactiveFileReader(5000, session, positions_file, read_positions)
+    c_pending <- reactiveVal(NULL); c_loaded <- reactiveVal(NULL)
+    observeEvent(c_book(), {
+        nm <- vapply(c_book(), function(p) p$name, "")
+        updateSelectInput(session, "c_position", choices = c("-" = "", nm),
+                          selected = if (isTRUE(isolate(input$c_position) %in% nm)) isolate(input$c_position) else "")
+    })
+    c_sel <- reactive({
+        one <- input$c_structure %in% CHAIN_ONE_STRIKE
+        k <- suppressWarnings(as.numeric(c(input$c_k1, if (!one) input$c_k2)))
+        list(ticker = c_ticker_deb(), expiry = input$c_expiry, structure = input$c_structure,
+             trade = input$c_side, k = sort(k))
+    })
+    c_is <- function(sel, p, what = c("ticker", "expiry", "structure", "trade", "k")) {
+        want <- list(ticker = p$ticker, expiry = p$expiry, structure = p$structure, trade = p$trade,
+                     k = unique(c(p$k1, p$k2)))
+        all(vapply(what, function(w) isTRUE(all.equal(sel[[w]], want[[w]])), TRUE))
+    }
+    c_give_up <- function(msg) {
+        c_pending(NULL); c_loaded(NULL)
+        updateSelectInput(session, "c_position", selected = ""); updateTextInput(session, "c_entry", value = "")
+        showNotification(msg, type = "error", duration = 10)
+    }
+    observeEvent(input$c_position, {
+        req(nzchar(input$c_position))
+        hit <- Filter(function(p) identical(p$name, input$c_position), c_book()); req(length(hit) > 0)
+        p <- position_inputs(hit[[1]])
+        if (is.null(p)) return(c_give_up(paste0(input$c_position, ": its legs are not a structure the pricer knows.")))
+        c_loaded(NULL); c_pending(p)
+        updateTextInput(session, "c_ticker", value = p$ticker)
+        updateSelectInput(session, "c_structure", selected = p$structure)
+        updateSelectInput(session, "c_side", selected = p$trade)
+        updateNumericInput(session, "c_qty", value = p$lots)
+        updateTextInput(session, "c_entry", value = format(p$entry))
+        if (p$has_stock) showNotification("This position has a share hedge: it is NOT in these numbers.",
+                                          type = "warning", duration = 15)
+    })
+    # walks a pending position in; low priority so the default-setters go first
+    observe({
+        p <- c_pending(); req(p, c_opened()); sel <- c_sel()
+        req(c_is(sel, p, "ticker"))
+        st <- tryCatch(chain_strip(), error = function(e) NULL)
+        if (is.null(st)) return(c_give_up(paste("No chain for", p$ticker)))
+        if (!p$expiry %in% as.character(st$expirDate))
+            return(c_give_up(paste0(p$name, ": ", p$expiry, " is not a quoted expiry in the chain.")))
+        if (!c_is(sel, p, "expiry")) return(updateSelectInput(session, "c_expiry", selected = p$expiry))
+        req(c_is(sel, p, c("structure", "trade")))
+        if (!all(c(p$k1, p$k2) %in% chain_exp()$strike))
+            return(c_give_up(paste0(p$name, ": a strike is not in the chain (split or adjusted?).")))
+        if (!c_is(sel, p, "k")) {
+            updateSelectInput(session, "c_k1", selected = p$k1)
+            return(updateSelectInput(session, "c_k2", selected = p$k2))
+        }
+        c_loaded(p); c_pending(NULL)
+    }, priority = -10)
+    # an entry price belongs to one exact structure: drop it when that changes
+    observeEvent(c_sel(), {
+        if (!is.null(c_pending())) return()
+        p <- c_loaded()
+        if (!is.null(p) && c_is(c_sel(), p)) return()
+        # touch only what is set: a blanket reset can reach the browser after the
+        # user has already picked a position and blank the dropdown
+        if (nzchar(trimws(isolate(input$c_entry)))) updateTextInput(session, "c_entry", value = "")
+        if (!is.null(p)) { c_loaded(NULL); updateSelectInput(session, "c_position", selected = "") }
+    }, ignoreInit = TRUE, priority = -20)
+    # NULL (= use the mid) while a load is under way or the box is not a price
+    c_entry <- reactive({
+        x <- suppressWarnings(as.numeric(input$c_entry))
+        if (!is.null(c_pending()) || length(x) != 1 || !is.finite(x) || x <= 0) NULL else x
+    })
+
     # expiry choices follow the chain; default to the one nearest 30 days
     observeEvent(chain_strip(), {
         st <- chain_strip()
         ch <- setNames(as.character(st$expirDate), st$label)
         sel <- as.character(st$expirDate[which.min(abs(st$dte - 30))])
+        p <- c_pending()
+        if (!is.null(p) && p$ticker == c_ticker_deb() && p$expiry %in% ch) sel <- p$expiry
         updateSelectInput(session, "c_expiry", choices = ch, selected = sel)
     })
     chain_exp <- reactive({
@@ -3137,18 +3590,27 @@ server <- function(input, output, session) {
                       "Strangle"      = c(pick(0.75), pick(0.25)),   # put 25d = call delta 0.75
                       "Straddle"      = c(atm, atm),
                       "Call vertical" = c(pick(0.30), pick(0.15)),
-                      "Put vertical"  = c(pick(0.85), pick(0.70)))   # put 15d / put 30d
+                      "Put vertical"  = c(pick(0.85), pick(0.70)),   # put 15d / put 30d
+                      "Call"          = c(pick(0.25), pick(0.25)),
+                      "Put"           = c(pick(0.75), pick(0.75)))
+        p <- c_pending()
+        if (!is.null(p) && c_is(c_sel(), p, c("ticker", "expiry", "structure")) &&
+            all(c(p$k1, p$k2) %in% ks)) def <- c(p$k1, p$k2)
         updateSelectInput(session, "c_k1", choices = ks, selected = def[1])
         updateSelectInput(session, "c_k2", choices = ks, selected = def[2])
     })
 
     output$chain_status <- renderUI({
-        ch <- chain_df(); st <- chain_strip(); hv <- chain_hv(); cc <- chain_core()
+        invalidateLater(60000)     # the age moves on even when nothing else does
+        ch <- chain_df(); qa <- quote_age(ch$quoteTime[1]); st <- chain_strip(); hv <- chain_hv(); cc <- chain_core()
         iv30 <- if (nrow(cc)) cc$exErnIv30d else NA
         pct  <- if (nrow(cc)) cc$ivPctile1y else NA
         HTML(sprintf(
-            "<b>%s</b> spot <b>%.2f</b> &nbsp; quote %s UTC &nbsp;|&nbsp; core %s: IV30 %s (1y pctile %s), HV20 %s, HV60 %s, HV252 %s &nbsp;|&nbsp; %d expiries, %d strikes",
-            c_ticker_deb(), ch$stockPrice[1], format(ch$quoteTime[1], "%Y-%m-%d %H:%M"),
+            "<b>%s</b> spot <b>%.2f</b> &nbsp; <span style='%s'>quote %s ET, %s</span> &nbsp;|&nbsp; core %s: IV30 %s (1y pctile %s), HV20 %s, HV60 %s, HV252 %s &nbsp;|&nbsp; %d expiries, %d strikes",
+            c_ticker_deb(), ch$stockPrice[1],
+            if (qa$old) "color:#b00020; font-weight:bold" else "",
+            format(ch$quoteTime[1], "%Y-%m-%d %H:%M", tz = "America/New_York"),
+            paste0(qa$text, if (qa$old) " - press Refresh quotes" else ""),
             if (nrow(cc)) format(as.Date(cc$tradeDate)) else "n/a",
             if (is.finite(iv30)) sprintf("%.1f%%", iv30) else "n/a",
             if (is.finite(pct)) sprintf("%.0f", pct) else "n/a",
@@ -3299,11 +3761,43 @@ server <- function(input, output, session) {
         dt
     })
 
+    # ---- strangle comparison ----
+    chain_cmp <- reactive({ ce <- chain_exp(); req(nrow(ce) > 0); strangle_compare(ce) })
+    output$chain_cmp_tbl <- renderDT({
+        d <- chain_cmp(); validate(need(!is.null(d), "No two-sided quotes in this expiry to compare."))
+        out <- d %>% transmute(Structure = label,
+            Strikes = ifelse(k1 == k2, as.character(k1), paste0(k1, "P / ", k2, "C")),
+            `Delta p/c` = sprintf("%.2f / %.2f", d_put, d_call),
+            `Credit mid` = sprintf("%.2f", mid), `Credit bid` = sprintf("%.2f", bid), `Half-spread %` = round(hs, 1),
+            `Break-evens` = sprintf("%.2f (%+.1f%%) / %.2f (%+.1f%%)", be_lo, be_lo_pct, be_hi, be_hi_pct),
+            `in sd` = sprintf("%+.1f / %+.1f", be_lo_sd, be_hi_sd),
+            `Margin $` = round(margin), `Credit % margin` = round(yield, 1),
+            `Theta $/day` = round(theta, 1), `Vega $/pt` = round(vega, 1), `2x hit at` = at2x, tightest)
+        DT::datatable(out, rownames = FALSE, selection = "single",
+                      options = list(dom = "t", paging = FALSE, ordering = FALSE, scrollX = TRUE,
+                                     columnDefs = list(list(visible = FALSE, targets = ncol(out) - 1)))) %>%
+            DT::formatStyle("Half-spread %", "tightest",
+                            backgroundColor = DT::styleEqual(TRUE, "#d4edda"), fontWeight = DT::styleEqual(TRUE, "bold"))
+    })
+    # goes through c_pending like a held position, or the structure's default
+    # strikes would overwrite the ones just picked; no entry, so it starts at mid
+    observeEvent(input$chain_cmp_tbl_rows_selected, {
+        d <- chain_cmp()[input$chain_cmp_tbl_rows_selected, ]
+        c_loaded(NULL)
+        c_pending(list(name = d$label, ticker = c_ticker_deb(), expiry = input$c_expiry, structure = d$structure,
+                       trade = "Sell", k1 = d$k1, k2 = d$k2))
+        updateSelectInput(session, "c_position", selected = ""); updateTextInput(session, "c_entry", value = "")
+        updateSelectInput(session, "c_structure", selected = d$structure)
+        updateSelectInput(session, "c_side", selected = "Sell")
+        DT::selectRows(DT::dataTableProxy("chain_cmp_tbl"), NULL)     # so the same row can be clicked again
+    })
+
     # ---- pricer ----
     chain_priced <- reactive({
         ce <- chain_exp(); req(nrow(ce) > 0, input$c_k1, input$c_k2)
         k1 <- as.numeric(input$c_k1); k2 <- as.numeric(input$c_k2)
-        if (input$c_structure != "Straddle" && k1 > k2) { tmp <- k1; k1 <- k2; k2 <- tmp }
+        if (input$c_structure %in% CHAIN_ONE_STRIKE) k2 <- k1
+        if (k1 > k2) { tmp <- k1; k1 <- k2; k2 <- tmp }
         legs <- structure_legs(input$c_structure, input$c_side, k1, k2)
         pr <- price_structure(ce, legs, input$c_side)
         validate(need(!is.null(pr), "One of the strikes is not in this expiry."))
@@ -3311,6 +3805,7 @@ server <- function(input, output, session) {
         pr$S <- ce$stockPrice[1]; pr$T <- ce$dte[1] / 365; pr$dte <- ce$dte[1]
         atm <- ce[which.min(abs(ce$delta - 0.5)), ]
         pr$atm_iv <- (atm$callMidIv + atm$putMidIv) / 2
+        pr$entry <- c_entry()      # NULL when none: every P&L then starts at mid
         pr
     })
 
@@ -3340,10 +3835,26 @@ server <- function(input, output, session) {
         # pr$theta is already signed from the trader's side (positive = decay earned)
         HTML(paste0(
             sprintf("<p style='font-size:16px'><b>%s %s %s %s</b> &nbsp; expiry %s (%dd), spot %.2f</p>",
-                    input$c_side, input$c_structure, if (input$c_structure == "Straddle") pr$k1 else paste0(pr$k1, "/", pr$k2),
+                    input$c_side, input$c_structure, if (input$c_structure %in% CHAIN_ONE_STRIKE) pr$k1 else paste0(pr$k1, "/", pr$k2),
                     c_ticker_deb(), input$c_expiry, pr$dte, pr$S),
             sprintf("<p><b>%s: mid %.2f &nbsp; natural %.2f &nbsp; ORATS model %.2f</b> &nbsp; (half-spread %.1f%% of premium)</p>",
                     what, pr$mid, pr$touch, pr$model, hs),
+            local({
+                if (is.null(pr$entry)) return("")
+                lg <- pr$legs; sgn <- if (pr$credit_side) 1 else -1
+                # closing crosses the other way: shorts bought at the ask, longs sold at the bid
+                out <- -sgn * sum(lg$pos * ifelse(lg$pos < 0, lg$ask, lg$bid))
+                usd <- function(x) sprintf("%s$%s", if (x < 0) "-" else "+",
+                                           format(round(abs(x)), big.mark = ",", scientific = FALSE))
+                pnl <- function(v) { x <- sgn * (pr$entry - v) * 100 * qty
+                    sprintf("%s (%+.0f%% of premium)", usd(x), 100 * sgn * (pr$entry - v) / pr$entry) }
+                paste0("<p style='font-size:15px'><b>Held from ", sprintf("%.2f", pr$entry), ": P&L ", pnl(pr$mid),
+                       " at mid</b> &nbsp;|&nbsp; ", pnl(out), sprintf(" closing now at %.2f", out),
+                       if (pr$credit_side) sprintf(" &nbsp;|&nbsp; 2x credit = mark %.2f", 2 * pr$entry) else "",
+                       if (any(!(lg$bid > 0))) sprintf(paste0(" &nbsp;|&nbsp; <span style='color:#b00020'>a leg has no ",
+                           "bid, so the mid is not a market: at the ORATS model value %.2f the P&L is %s</span>"),
+                           pr$model, pnl(pr$model)) else "", "</p>")
+            }),
             sprintf("<p>Per contract: delta %+.2f (%+.0f shares) &nbsp; gamma %+.3f &nbsp; theta %+.3f/day &nbsp; vega %+.3f &nbsp;|&nbsp; x%d: delta %+.0f shares, theta %+.0f $/day</p>",
                     pr$delta, 100 * pr$delta, pr$gamma, pr$theta, pr$vega,
                     qty, 100 * pr$delta * qty, 100 * pr$theta * qty),
@@ -3380,7 +3891,7 @@ server <- function(input, output, session) {
 
     # P&L against spot for the structure as priced: at expiry, today, and
     # halfway there. Each leg keeps its own mid IV (sticky strike) and enters
-    # at mid, so the today line passes near zero at spot - the gap is mid vs
+    # at mid unless an entry price is given; at mid the today line passes near zero at spot - the gap is mid vs
     # Black-Scholes at that IV. Per-leg P&L is pos x (value - mid), so the
     # same sum serves both sides; x100 and x contracts for dollars.
     output$chain_payoff_plot <- renderPlotly({
@@ -3391,7 +3902,7 @@ server <- function(input, output, session) {
         pnl_at <- function(t) {
             vapply(S, function(s) sum(lg$pos * (mapply(function(cp, K, iv)
                 bs_price(s, K, t, CHAIN_RFR, if (is.finite(iv) && iv > 0) iv else pr$atm_iv, cp),
-                lg$cp, lg$strike, lg$iv) - lg$mid)), 0) * 100 * qty
+                lg$cp, lg$strike, lg$iv) - lg$mid)) + entry_shift(pr), 0) * 100 * qty
         }
         curves <- tibble(S = S, expiry = pnl_at(0), half = pnl_at(T0 / 2), today = pnl_at(T0))
         # break-evens at expiry: where the expiry line changes sign
@@ -3408,7 +3919,8 @@ server <- function(input, output, session) {
             add_lines(y = ~today, name = "today", line = list(color = "#1f77b4"),
                       hovertemplate = "S %{x:.2f}<br>today %{y:$,.0f}<extra></extra>") %>%
             layout(xaxis = list(title = "underlying at the horizon"),
-                   yaxis = list(title = sprintf("P&L, $ (x%d, entered at mid)", qty), zeroline = TRUE),
+                   yaxis = list(title = sprintf("P&L, $ (x%d, entry %s)", qty,
+                                                    if (is.null(pr$entry)) "at mid" else sprintf("%.2f", pr$entry)), zeroline = TRUE),
                    shapes = c(list(vline(S0, "#1f77b4", "dot"),
                                    list(type = "line", x0 = 0, x1 = 1, xref = "paper", y0 = 0, y1 = 0,
                                         line = list(color = "gray40", width = 1))),
@@ -3421,6 +3933,20 @@ server <- function(input, output, session) {
             config(responsive = TRUE, displaylogo = FALSE)
     })
 
+    # spot x date P&L; the slider is debounced so a drag redraws once
+    c_iv_shock_deb <- debounce(reactive(input$c_iv_shock), 300)
+    output$chain_pnl_heat <- renderPlotly({
+        pr <- chain_priced(); req(!is.null(c_iv_shock_deb()))
+        validate(need(all(is.finite(pr$legs$mid)) && is.finite(pr$atm_iv) && pr$atm_iv > 0,
+                      "A leg has no two-sided quote or the ATM IV is missing - nothing to draw."))
+        qd <- as.Date(chain_exp()$quoteTime[1]); ex <- chain_exp()$expirDate[1]
+        validate(need(is.finite(qd) && ex > qd, "Expires today - the payoff chart above is all there is."))
+        qty <- max(1, as.integer(input$c_qty), na.rm = TRUE)
+        pnl_heatmap(pr, qd, ex, c_iv_shock_deb(), qty,
+                    paste(c_ticker_deb(), input$c_side, input$c_structure,
+                          paste(unique(sort(pr$legs$strike)), collapse = "/")))
+    })
+
     output$chain_fair_tbl <- renderDT({
         pr <- chain_priced(); hv <- chain_hv()
         vols <- c(HV20 = unname(hv["HV20"]), HV60 = unname(hv["HV60"]), HV252 = unname(hv["HV252"]),
@@ -3430,6 +3956,68 @@ server <- function(input, output, session) {
             transmute(assumption, `vol %` = round(100 * vol, 1), value = round(value, 2),
                       `edge at mid` = round(if (pr$credit_side) pr$mid - value else value - pr$mid, 2))
     }, options = list(dom = "t"), rownames = FALSE)
+
+    # ---- Positions tab ----
+    # re-read when the book or any saved chain changes on disk
+    book_health <- reactivePoll(10000, session,
+        checkFunc = function() {
+            f <- c(positions_file, list.files(BOOK_CHAINS, "\\.csv$", full.names = TRUE))
+            paste(Sys.Date(), sum(as.numeric(file.mtime(f)), na.rm = TRUE), length(f))
+        },
+        valueFunc = function() {
+            ps <- read_positions(positions_file)
+            if (!length(ps)) return(NULL)
+            px <- ORATS_core %>% ungroup() %>%
+                dplyr::filter(ticker %in% vapply(ps, function(p) p$ticker, "")) %>%
+                transmute(key = paste(ticker, as.Date(tradeDate)), px = as.numeric(pxAtmIv))
+            rows <- lapply(ps, function(p) {
+                r <- tryCatch(position_health(p, read_saved_chain(p$ticker, p$expiry),
+                                              px$px[match(paste(p$ticker, p$opened), px$key)]),
+                              error = function(e) tibble(position = p$name, entry = p$entry, sev = 2,
+                                                         flags = paste("could not price:", conditionMessage(e))))
+                r$notes <- paste(p$notes, collapse = "\n"); r
+            })
+            d <- bind_rows(rows)
+            # a ticker the last run did not fetch keeps an older file
+            newest <- suppressWarnings(max(as.Date(d$quote), na.rm = TRUE))
+            old <- !is.na(d$quote) & as.Date(d$quote) < newest
+            d$flags[old] <- paste0("OLD QUOTE ", format(d$quote[old], "%m-%d"),
+                                   ifelse(nzchar(d$flags[old]), "; ", ""), d$flags[old])
+            d$sev[old] <- 2
+            d %>% arrange(desc(sev), days)
+        })
+    output$book_status <- renderUI({
+        d <- book_health(); validate(need(!is.null(d), "No open positions found in positions.toml."))
+        if (all(is.na(d$quote))) return(HTML("<p style='color:#b00020'><b>No saved chains.</b> Run run_book.sh.</p>"))
+        qt <- min(d$quote, na.rm = TRUE)
+        # full sessions that have ended since the quote
+        missed <- nyse_sessions(as.Date(qt), Sys.Date() - 1)
+        HTML(sprintf("<p style='font-size:16px'><b>%d positions, P&L %s$%s at mid, %s$%s closing at the quotes</b>%s &nbsp;|&nbsp; <span style='color:%s'>oldest quote %s ET%s</span></p>",
+            nrow(d), if (sum(d$pnl, na.rm = TRUE) < 0) "-" else "+", format(round(abs(sum(d$pnl, na.rm = TRUE))), big.mark = ","),
+            if (sum(d$pnl_close, na.rm = TRUE) < 0) "-" else "+", format(round(abs(sum(d$pnl_close, na.rm = TRUE))), big.mark = ","),
+            if (anyNA(d$pnl)) sprintf(" (%d not priced)", sum(is.na(d$pnl))) else "",
+            if (missed > 0) "#b00020" else "#555555", format(qt, "%a %Y-%m-%d %H:%M", tz = "America/New_York"),
+            if (missed > 0) sprintf(" - %d session%s old, run run_book.sh", missed, if (missed > 1) "s" else "") else ""))
+    })
+    output$book_tbl <- renderDT({
+        d <- book_health(); req(d)
+        out <- d %>% transmute(Position = position, Flags = flags, Days = days, Sessions = sessions,
+                               Spot = round(spot, 2), Entry = entry, Mark = round(mark, 3),
+                               `P&L $` = round(pnl), `Close now $` = round(pnl_close), `% of 2x` = round(to2x),
+                               `Short strike` = strike, `Room %` = round(room, 1), `Room sd` = round(room_sd, 1),
+                               `2x hit at` = spot2x, `Buy-back %/session` = round(buyback, 3), sev)
+        DT::datatable(out, rownames = FALSE, selection = "single",
+                      options = list(dom = "t", paging = FALSE, scrollX = TRUE,
+                                     columnDefs = list(list(visible = FALSE, targets = ncol(out) - 1)))) %>%
+            DT::formatStyle("sev", target = "row",
+                            backgroundColor = DT::styleEqual(c(2, 1), c("#ffe3e3", "#fff3cd"))) %>%
+            DT::formatStyle(c("P&L $", "Close now $"), color = DT::styleInterval(-0.5, c("#b00020", "#0a7d33")))
+    })
+    output$book_notes <- renderUI({
+        d <- book_health(); i <- input$book_tbl_rows_selected; req(d)
+        if (!length(i) || i > nrow(d)) return(HTML("<p><i>Click a row to read its notes and exit rules.</i></p>"))
+        tagList(h4(d$position[i]), tags$pre(style = "white-space: pre-wrap;", d$notes[i]))
+    })
 
     output$pairs_plot <- renderPlot({
         ticker_1 <- pair_1_deb()
