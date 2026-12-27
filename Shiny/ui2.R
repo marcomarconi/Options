@@ -1234,7 +1234,7 @@ ui <- fillPage(
                                                column(6, plotlyOutput("ticker_plot_2", height = "620px")),
                                                column(6, plotlyOutput("ticker_plot_rv_est", height = "620px"))
                                            ),
-                                           plotlyOutput("ticker_plot_vrp2", height = "480px"),
+                                           plotlyOutput("ticker_plot_vrp2", height = "620px"),
                                            plotlyOutput("ticker_plot_regime"),
                                            plotlyOutput("ticker_plot_3"),
                                            plotlyOutput("ticker_plot_smile", height = "480px"),
@@ -3019,10 +3019,9 @@ server <- function(input, output, session) {
         # A session where the name fails a screen filter (volume, IV range, confidence) has no
         # row, so the lines BREAK there instead of carrying a score forward - it was not in the
         # cross-section that day. Ranked within ETFs or within stocks, never pooled.
-        # Most gaps are MONTHLY-EXPIRY WEEKS: the screen's MIN_PREM gate reads straPxM1, the
-        # front-month straddle, which on a low-priced name collapses toward 0 as M1 expires
-        # (UNG 0.03 on 2026-07-17, IBIT 0.15 on 2026-10-16), so the live screener drops the
-        # name those days too. 14 of UNG's 127 sessions Jun-Dec 2026, 4 of IBIT's.
+        # Most gaps are OPTION VOLUME: 20d average under 10k contracts/day (XRT, all 203 of its gaps in
+        # 524 sessions); the lower panel shows it (2026-12-27). HYG's are mostly IV30 under 5. The
+        # monthly-expiry gaps were a screener bug, fixed 2026-12-21.
         validate(need(!is.null(vrp_hist), "vrp_etf_v2 score history not available (see the R console)."))
         tk <- t_ticker_deb()
         h <- vrp_hist %>% dplyr::filter(ticker == tk)
@@ -3033,7 +3032,8 @@ server <- function(input, output, session) {
         h <- h %>% dplyr::filter(univ == !!univ)
         cut <- if (univ == "ETF") 0.70 else 0.80
         # every session the app has for this name, so missing screen days become NA gaps
-        df <- ticker_df() %>% dplyr::select(tradeDate) %>% mutate(tradeDate = as.Date(tradeDate)) %>%
+        df <- ticker_df() %>% dplyr::select(tradeDate, cVolu, pVolu, avgOptVolu20d) %>%
+            mutate(tradeDate = as.Date(tradeDate), optVolu = cVolu + pVolu) %>%
             dplyr::full_join(h, by = "tradeDate") %>% arrange(tradeDate)
         df <- df %>% dplyr::filter(tradeDate >= min(h$tradeDate)) %>% t_win()
         validate(need(any(is.finite(df$score)), paste0(tk, ": no screen rows in this display window.")))
@@ -3048,7 +3048,7 @@ server <- function(input, output, session) {
                         if (stale > 0) "last ranked" else "ranked", last$n_univ, univ,
                         format(last$tradeDate), cut, sum(in_win$score >= cut), nrow(in_win))
         hov <- function(lab) paste0("%{x|%Y-%m-%d}<br>", lab, " %{y:.2f}<extra></extra>")
-        plot_ly(df, x = ~tradeDate) %>%
+        p_score <- plot_ly(df, x = ~tradeDate) %>%
             add_lines(y = ~q_ivrv, name = "IV/RV rank", connectgaps = FALSE, hovertemplate = hov("IV/RV rank"),
                       line = list(color = "royalblue", width = 1.3)) %>%
             add_lines(y = ~q_vov, name = "vol-of-vol rank", connectgaps = FALSE, hovertemplate = hov("vol-of-vol rank"),
@@ -3060,20 +3060,46 @@ server <- function(input, output, session) {
                       hovertemplate = paste0("%{x|%Y-%m-%d}<br><b>score %{y:.2f}</b><br>ranked among %{customdata} ",
                                              univ, "s<extra></extra>"),
                       line = list(color = "black", width = 2.8)) %>%
-            layout(font = list(size = 16), margin = list(t = 110),
+            layout(yaxis = list(title = list(text = "rank in the day's universe", font = list(size = 13)), range = c(0, 1.02)),
+                   shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = cut, y1 = cut,
+                                      line = list(color = "firebrick", dash = "dash", width = 2))))
+
+        # Lower panel: the day's option volume, and the 20d average the screen actually gates on
+        # (screener.py --min-vol 10000). Grey bars = sessions with no score, whatever the reason.
+        # The axis is scaled to the average, so one-day spikes run off the top; hover gives their value.
+        min_vol <- 10000
+        vol_top <- 1.3 * max(df$avgOptVolu20d, min_vol, na.rm = TRUE)
+        df$ranked <- is.finite(df$score)
+        p_vol <- plot_ly(df, x = ~tradeDate)
+        for (k in c(TRUE, FALSE)) if (any(df$ranked == k))
+            p_vol <- p_vol %>% add_bars(data = df[df$ranked == k, ], x = ~tradeDate, y = ~optVolu,
+                          name = if (k) "option volume, ranked" else "option volume, not ranked",
+                          marker = list(color = if (k) "steelblue" else "silver", line = list(width = 0)),
+                          hovertemplate = paste0("%{x|%Y-%m-%d}<br>option volume %{y:,.0f}",
+                                                 if (k) "" else "<br>not ranked", "<extra></extra>"))
+        p_vol <- p_vol %>%
+            add_lines(data = df, x = ~tradeDate, y = ~avgOptVolu20d, name = "20d average volume", connectgaps = FALSE,
+                      hovertemplate = "%{x|%Y-%m-%d}<br>20d average %{y:,.0f}<extra></extra>",
+                      line = list(color = "black", width = 1.8)) %>%
+            layout(yaxis = list(title = list(text = "contracts/day", font = list(size = 13)), range = c(0, vol_top), nticks = 4), barmode = "overlay", bargap = 0,
+                   shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = min_vol, y1 = min_vol,
+                                      line = list(color = "firebrick", dash = "dash", width = 1.5))))
+
+        subplot(p_score, p_vol, nrows = 2, heights = c(0.70, 0.30), shareX = TRUE, titleY = TRUE, margin = 0.02) %>%
+            layout(font = list(size = 16), margin = list(t = 110), barmode = "overlay", bargap = 0,
                    title = plot_title(paste0("vrp_etf_v2 score and its three ranks (", univ,
                                              " universe; SELL at ", sprintf("%.2f", cut), ")")),
                    xaxis = list(title = ""),
-                   yaxis = list(title = "percentile rank within the day's universe", range = c(0, 1.02)),
-                   legend = list(orientation = "h", x = 0, y = -0.12),
-                   shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = cut, y1 = cut,
-                                      line = list(color = "firebrick", dash = "dash", width = 2))),
+                   legend = list(orientation = "h", x = 0, y = -0.1),
                    annotations = list(
                        list(text = head, x = 0.5, y = 1.0, xref = "paper", yref = "paper",
                             xanchor = "center", yanchor = "bottom", showarrow = FALSE, font = list(size = 14)),
                        list(text = sprintf("SELL %.2f", cut), x = 1, y = cut, xref = "paper", yref = "y",
                             xanchor = "right", yanchor = "bottom", showarrow = FALSE,
-                            font = list(color = "firebrick", size = 13))))
+                            font = list(color = "firebrick", size = 13)),
+                       list(text = if (min_vol > 0.05 * vol_top) "screen minimum 10k (20d average)" else "", x = 1, y = min_vol, xref = "paper", yref = "y2",
+                            xanchor = "right", yanchor = "bottom", showarrow = FALSE,
+                            font = list(color = "firebrick", size = 12))))
     })
 
     output$ticker_plot_5 <- renderPlotly({
